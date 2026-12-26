@@ -1,0 +1,561 @@
+// Right-sidebar components panel ("PDF 书架与笔记"): displays reading progress across documents,
+// continues reading at exact saved page/scroll offset, lists workspace PDFs, and browses/exports annotations.
+import {
+  atom,
+  Badge,
+  Box,
+  Button,
+  Callout,
+  Card,
+  EmptyState,
+  files,
+  Heading,
+  IconButton,
+  Input,
+  on,
+  plugin,
+  Progress,
+  read,
+  RelativeTime,
+  Row,
+  Separator,
+  set,
+  Spinner,
+  Stack,
+  Tab,
+  Tabs,
+  Text,
+  ui,
+  type PanelContext
+} from 'orca'
+import type { LibrarySnapshot } from './protocol'
+import {
+  ANNOTATION_COLORS,
+  annotationKindLabel,
+  cleanJson,
+  computeProgressPercent,
+  createEmptyLibraryIndex,
+  formatReadingDuration,
+  type AnnotationSummaryItem,
+  type DocSummary,
+  type WorkspacePdfFile
+} from './types'
+
+const snapshotAtom = atom<LibrarySnapshot>({
+  workspaceId: null,
+  workspaceName: null,
+  index: createEmptyLibraryIndex(),
+  workspacePdfs: [],
+  recentAnnotations: []
+})
+
+const loadingAtom = atom<boolean>(true)
+const activeTabAtom = atom('activeTab', 'progress', { persist: 'plugin' })
+const searchQueryAtom = atom('searchQuery', '')
+const bannerAtom = atom<{ tone: 'accent' | 'success' | 'warning' | 'danger'; message: string } | null>(
+  null
+)
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+async function refreshSnapshot(rescan = false): Promise<void> {
+  set(loadingAtom, true)
+  try {
+    const snap = await plugin.request('pdf.getSnapshot', { rescan })
+    set(snapshotAtom, snap)
+  } catch (err) {
+    set(bannerAtom, {
+      tone: 'danger',
+      message: err instanceof Error ? err.message : '加载 PDF 书架数据失败'
+    })
+  } finally {
+    set(loadingAtom, false)
+  }
+}
+
+async function openDocInEditor(params: {
+  docId?: string
+  workspaceId?: string
+  relativePath?: string
+  page?: number
+  scrollRatio?: number
+  annotationId?: string
+}): Promise<void> {
+  set(bannerAtom, null)
+  const res = await plugin.request('pdf.openDocument', cleanJson(params))
+  if (!res.opened && res.reason) {
+    set(bannerAtom, { tone: 'warning', message: res.reason })
+  }
+}
+
+async function toggleCompleted(doc: DocSummary): Promise<void> {
+  await plugin.request(
+    'pdf.updateDocMeta',
+    cleanJson({
+      docId: doc.docId,
+      completed: !doc.completed
+    })
+  )
+  await refreshSnapshot(false)
+}
+
+async function removeRecord(docId: string): Promise<void> {
+  await plugin.request('pdf.removeDocRecord', { docId })
+  await refreshSnapshot(false)
+}
+
+async function exportMarkdownNotes(docId?: string): Promise<void> {
+  try {
+    const { markdown, suggestedName } = await plugin.request(
+      'pdf.exportMarkdown',
+      cleanJson(docId ? { docId } : {})
+    )
+    const res = await files.saveAs({
+      suggestedName,
+      mimeType: 'text/markdown',
+      data: markdown
+    })
+    if (res.status === 'saved') {
+      set(bannerAtom, { tone: 'success', message: `已导出阅读笔记：${suggestedName}` })
+    }
+  } catch (err) {
+    set(bannerAtom, {
+      tone: 'warning',
+      message: err instanceof Error ? err.message : '导出笔记失败'
+    })
+  }
+}
+
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(
+    plugin.on('pdf.libraryChanged', () => {
+      void refreshSnapshot(false)
+    }),
+    on('workspace.changed', () => {
+      void refreshSnapshot(true)
+    })
+  )
+  void refreshSnapshot(false)
+}
+
+function renderContinueHero(doc: DocSummary) {
+  const title = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
+  const pct = computeProgressPercent(doc)
+  return (
+    <Card
+      title={`最近阅读：${title}`}
+      description={doc.relativePath ? doc.relativePath : `共 ${doc.totalPages} 页`}
+    >
+      <Stack gap="sm">
+        <Row justify="between" align="center">
+          <Text size="xs" muted>
+            第 {doc.currentPage} / {doc.totalPages} 页（最远第 {doc.furthestPage} 页）
+          </Text>
+          <Badge tone={doc.completed ? 'success' : 'accent'}>
+            {doc.completed ? '已读完' : `${pct}%`}
+          </Badge>
+        </Row>
+        {ui.has('Progress') ? <Progress label="阅读进度" labelHidden value={pct} /> : null}
+        <Row justify="between" align="center" wrap>
+          <Text size="xs" muted>
+            批注 {doc.annotationCount} · 书签 {doc.bookmarkCount} · 累计{' '}
+            {formatReadingDuration(doc.totalReadingSeconds)} ·{' '}
+            <RelativeTime at={doc.lastReadAt} muted />
+          </Text>
+          <Button
+            size="xs"
+            variant="solid"
+            tone="accent"
+            icon="play"
+            onPress={() =>
+              void openDocInEditor({
+                docId: doc.docId,
+                workspaceId: doc.workspaceId,
+                relativePath: doc.relativePath,
+                page: doc.currentPage,
+                scrollRatio: doc.scrollRatio
+              })
+            }
+          >
+            继续阅读
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function renderProgressDocCard(doc: DocSummary) {
+  const title = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
+  const pct = computeProgressPercent(doc)
+  return (
+    <Box
+      key={doc.docId}
+      direction="column"
+      gap="xs"
+      padding="sm"
+      border
+      radius="md"
+      background="card"
+    >
+      <Row justify="between" align="center">
+        <Text weight="semibold" truncate>
+          {title}
+        </Text>
+        <Badge tone={doc.completed ? 'success' : 'accent'}>
+          {doc.completed ? '已读完' : `${doc.currentPage}/${doc.totalPages} (${pct}%)`}
+        </Badge>
+      </Row>
+      {doc.relativePath ? (
+        <Text size="xs" muted truncate>
+          {doc.relativePath}
+        </Text>
+      ) : null}
+      {ui.has('Progress') ? <Progress label="进度" labelHidden value={pct} /> : null}
+      <Text size="xs" muted>
+        批注 {doc.annotationCount} · 书签 {doc.bookmarkCount} ·{' '}
+        {formatReadingDuration(doc.totalReadingSeconds)} · <RelativeTime at={doc.lastReadAt} muted />
+      </Text>
+      <Row justify="between" align="center" wrap>
+        <Row gap="xs">
+          <Button
+            size="xs"
+            variant="outline"
+            icon="play"
+            onPress={() =>
+              void openDocInEditor({
+                docId: doc.docId,
+                workspaceId: doc.workspaceId,
+                relativePath: doc.relativePath,
+                page: doc.currentPage,
+                scrollRatio: doc.scrollRatio
+              })
+            }
+          >
+            打开续读
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="check"
+            onPress={() => void toggleCompleted(doc)}
+          >
+            {doc.completed ? '设为在读' : '标记读完'}
+          </Button>
+        </Row>
+        <Row gap="xs">
+          <IconButton
+            size="xs"
+            variant="ghost"
+            icon="download"
+            label={`导出 ${title} 笔记`}
+            tooltip="导出 Markdown 阅读笔记"
+            onPress={() => void exportMarkdownNotes(doc.docId)}
+          />
+          <IconButton
+            size="xs"
+            variant="ghost"
+            tone="danger"
+            icon="delete"
+            label={`删除 ${title} 记录`}
+            tooltip="移除此文档的进度与批注记录"
+            onPress={() => void removeRecord(doc.docId)}
+          />
+        </Row>
+      </Row>
+    </Box>
+  )
+}
+
+function renderWorkspacePdfRow(file: WorkspacePdfFile, docs: Record<string, DocSummary>) {
+  const tracked = file.docId ? docs[file.docId] : undefined
+  const pct = tracked ? computeProgressPercent(tracked) : 0
+  return (
+    <Box
+      key={`${file.workspaceId}:${file.relativePath}`}
+      direction="column"
+      gap="xs"
+      padding="sm"
+      border
+      radius="md"
+      background="card"
+    >
+      <Row justify="between" align="center">
+        <Text weight="medium" truncate>
+          {file.fileName}
+        </Text>
+        {tracked ? (
+          <Badge tone={tracked.completed ? 'success' : 'accent'}>
+            {tracked.completed ? '已读完' : `在读 ${pct}%`}
+          </Badge>
+        ) : (
+          <Badge tone="neutral">未读</Badge>
+        )}
+      </Row>
+      <Text size="xs" muted truncate>
+        {file.relativePath} · {formatFileSize(file.sizeBytes)}
+      </Text>
+      {tracked && ui.has('Progress') ? <Progress label="进度" labelHidden value={pct} /> : null}
+      <Row justify="between" align="center">
+        <Text size="xs" muted>
+          {tracked
+            ? `第 ${tracked.currentPage}/${tracked.totalPages} 页 · 批注 ${tracked.annotationCount}`
+            : '点击即可在 Orca 标签页中阅读与批注'}
+        </Text>
+        <Button
+          size="xs"
+          variant="outline"
+          icon="book"
+          onPress={() =>
+            void openDocInEditor({
+              docId: tracked?.docId,
+              workspaceId: file.workspaceId,
+              relativePath: file.relativePath,
+              page: tracked?.currentPage ?? 1,
+              scrollRatio: tracked?.scrollRatio ?? 0
+            })
+          }
+        >
+          {tracked ? '继续阅读' : '开始阅读'}
+        </Button>
+      </Row>
+    </Box>
+  )
+}
+
+function renderAnnotationRow(item: AnnotationSummaryItem) {
+  const { annotation } = item
+  const colorLabel = ANNOTATION_COLORS[annotation.color]?.label ?? annotation.color
+  const kindLabel = annotationKindLabel(annotation.kind)
+  const quote =
+    annotation.kind === 'highlight' ||
+    annotation.kind === 'underline' ||
+    annotation.kind === 'strikethrough'
+      ? annotation.quote.trim()
+      : ''
+
+  return (
+    <Box
+      key={`${item.docId}:${annotation.id}`}
+      direction="column"
+      gap="xs"
+      padding="sm"
+      border
+      radius="md"
+      background="card"
+    >
+      <Row justify="between" align="center">
+        <Text size="xs" weight="semibold" truncate>
+          {item.docTitle}
+        </Text>
+        <Badge tone="accent">第 {annotation.page} 页</Badge>
+      </Row>
+      <Row justify="between" align="center">
+        <Badge tone="neutral">
+          {kindLabel} · {colorLabel}
+        </Badge>
+        <RelativeTime at={annotation.updatedAt} muted />
+      </Row>
+      {quote ? (
+        <Box padding="xs" background="muted" radius="sm">
+          <Text size="xs">“{quote}”</Text>
+        </Box>
+      ) : null}
+      {annotation.comment.trim() ? <Text size="sm">{annotation.comment.trim()}</Text> : null}
+      <Row justify="end">
+        <Button
+          size="xs"
+          variant="ghost"
+          icon="next"
+          onPress={() =>
+            void openDocInEditor({
+              docId: item.docId,
+              workspaceId: item.workspaceId,
+              relativePath: item.relativePath,
+              page: annotation.page,
+              annotationId: annotation.id
+            })
+          }
+        >
+          跳转定位
+        </Button>
+      </Row>
+    </Box>
+  )
+}
+
+export default function PdfLibraryPanel() {
+  const snap = read(snapshotAtom)
+  const isLoading = read(loadingAtom)
+  const tab = read(activeTabAtom)
+  const query = read(searchQueryAtom).trim().toLowerCase()
+  const banner = read(bannerAtom)
+
+  const allDocs = Object.values(snap.index.docs).sort((a, b) => b.lastReadAt - a.lastReadAt)
+  const heroDoc =
+    (snap.index.lastActiveDocId ? snap.index.docs[snap.index.lastActiveDocId] : undefined) ??
+    allDocs[0]
+
+  const filteredDocs = query
+    ? allDocs.filter((d) => {
+        const name = `${d.customTitle ?? ''} ${d.fileName ?? ''} ${d.title} ${d.relativePath ?? ''}`.toLowerCase()
+        return name.includes(query)
+      })
+    : allDocs
+
+  const filteredWorkspacePdfs = query
+    ? snap.workspacePdfs.filter((f) =>
+        `${f.fileName} ${f.relativePath}`.toLowerCase().includes(query)
+      )
+    : snap.workspacePdfs
+
+  const filteredAnnotations = query
+    ? snap.recentAnnotations.filter((item) => {
+        const quote =
+          item.annotation.kind === 'highlight' ||
+          item.annotation.kind === 'underline' ||
+          item.annotation.kind === 'strikethrough'
+            ? item.annotation.quote
+            : ''
+        return `${item.docTitle} ${quote} ${item.annotation.comment}`
+          .toLowerCase()
+          .includes(query)
+      })
+    : snap.recentAnnotations
+
+  return (
+    <Stack gap="md">
+      <Row justify="between" align="center">
+        <Heading level={2}>PDF 书架与笔记</Heading>
+        <Row gap="xs">
+          <IconButton
+            icon="download"
+            label="导出全部笔记"
+            tooltip="将全部 PDF 阅读进度与批注导出为 Markdown"
+            variant="ghost"
+            size="sm"
+            disabled={allDocs.length === 0}
+            onPress={() => void exportMarkdownNotes()}
+          />
+          <IconButton
+            icon="refresh"
+            label="扫描工作区 PDF"
+            tooltip="重新扫描当前工作区的 PDF 文件"
+            variant="ghost"
+            size="sm"
+            onPress={() => void refreshSnapshot(true)}
+          />
+        </Row>
+      </Row>
+
+      {banner ? (
+        <Callout tone={banner.tone} icon="info">
+          <Row justify="between" align="center">
+            <Text size="xs">{banner.message}</Text>
+            <IconButton
+              size="xs"
+              variant="ghost"
+              icon="close"
+              label="关闭提示"
+              onPress={() => set(bannerAtom, null)}
+            />
+          </Row>
+        </Callout>
+      ) : null}
+
+      {heroDoc ? renderContinueHero(heroDoc) : null}
+
+      <Input
+        label="搜索 PDF 或批注"
+        labelHidden
+        type="search"
+        placeholder="搜索书名、文件路径或批注摘录..."
+        value={read(searchQueryAtom)}
+        onChange={(val) => set(searchQueryAtom, val)}
+      />
+
+      <Tabs
+        label="PDF 管理标签页"
+        value={tab}
+        onChange={(next) => set(activeTabAtom, next)}
+      >
+        <Tab value="progress" label={`在读 (${allDocs.length})`} icon="book">
+          <Stack gap="sm">
+            {isLoading && allDocs.length === 0 ? (
+              <Row gap="xs" align="center">
+                <Spinner label="加载中" />
+                <Text size="xs" muted>
+                  正在读取阅读记录…
+                </Text>
+              </Row>
+            ) : filteredDocs.length === 0 ? (
+              <EmptyState
+                icon="book"
+                title={query ? '没有匹配的阅读记录' : '暂无阅读记录'}
+                description="在 Orca 文件树中点击任意 .pdf 文件，即可开启自动进度追踪与多色高亮批注。"
+              />
+            ) : (
+              filteredDocs.map((doc) => renderProgressDocCard(doc))
+            )}
+          </Stack>
+        </Tab>
+
+        <Tab
+          value="workspace"
+          label={`工作区 (${snap.workspacePdfs.length})`}
+          icon="folder"
+        >
+          <Stack gap="sm">
+            {snap.workspaceName ? (
+              <Text size="xs" muted>
+                当前工作区：{snap.workspaceName}
+              </Text>
+            ) : null}
+            {filteredWorkspacePdfs.length === 0 ? (
+              <EmptyState
+                icon="folder"
+                title={query ? '未找到匹配的 PDF 文件' : '当前工作区未发现 PDF 文件'}
+                description="将 .pdf 文档放入当前工作区目录后，点击右上角刷新即可在此一键打开。"
+              />
+            ) : (
+              filteredWorkspacePdfs.map((file) =>
+                renderWorkspacePdfRow(file, snap.index.docs)
+              )
+            )}
+          </Stack>
+        </Tab>
+
+        <Tab
+          value="notes"
+          label={`批注 (${snap.recentAnnotations.length})`}
+          icon="file-text"
+        >
+          <Stack gap="sm">
+            {filteredAnnotations.length === 0 ? (
+              <EmptyState
+                icon="file-text"
+                title={query ? '未找到匹配的批注' : '暂无批注摘录'}
+                description="阅读 PDF 时划选文字即可高亮，或使用便签、框选与画笔工具记录思考。"
+              />
+            ) : (
+              filteredAnnotations.map((item) => renderAnnotationRow(item))
+            )}
+          </Stack>
+        </Tab>
+      </Tabs>
+
+      <Separator />
+      <Text size="xs" muted>
+        提示：阅读进度与批注默认实时无感保存；如需写回原 PDF，可在阅读器右上角点击「保存 / 导出」。
+      </Text>
+    </Stack>
+  )
+}

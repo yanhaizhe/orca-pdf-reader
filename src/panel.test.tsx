@@ -1,0 +1,134 @@
+// Component tests for the right-sidebar "PDF 书架与笔记" panel.
+import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import * as panelModule from './panel'
+import type { LibrarySnapshot } from './protocol'
+import type { DocSummary } from './types'
+
+let view: TestPanel | undefined
+afterEach(async () => {
+  await view?.unmount()
+  view = undefined
+})
+
+test('renders reading progress, opens PDF at saved offset, and jumps to annotations', async () => {
+  const doc: DocSummary = {
+    docId: 'sha_123456',
+    sha256: '1234567890abcdef',
+    knownHashes: ['1234567890abcdef'],
+    title: 'Designing Data-Intensive Applications',
+    fileName: 'ddia.pdf',
+    relativePath: 'books/ddia.pdf',
+    workspaceId: 'ws-books',
+    totalPages: 100,
+    currentPage: 47,
+    furthestPage: 50,
+    scrollRatio: 0.42,
+    zoomMode: 'fit-width',
+    zoomScale: 1,
+    rotation: 0,
+    readingTheme: 'sepia',
+    annotationCount: 1,
+    bookmarkCount: 2,
+    totalReadingSeconds: 3600,
+    lastReadAt: 1_760_000_000_000,
+    completed: false
+  }
+
+  const openCalls: unknown[] = []
+  const metaCalls: unknown[] = []
+
+  const snapshot: LibrarySnapshot = {
+    workspaceId: 'ws-books',
+    workspaceName: 'tech-books',
+    index: {
+      version: 1,
+      lastActiveDocId: doc.docId,
+      pendingJump: null,
+      docs: { [doc.docId]: doc }
+    },
+    workspacePdfs: [
+      {
+        workspaceId: 'ws-books',
+        workspaceName: 'tech-books',
+        relativePath: 'books/ddia.pdf',
+        fileName: 'ddia.pdf',
+        sizeBytes: 4 * 1024 * 1024,
+        mtimeMs: 1_760_000_000_000,
+        sha256: doc.sha256,
+        docId: doc.docId
+      }
+    ],
+    recentAnnotations: [
+      {
+        docId: doc.docId,
+        docTitle: 'ddia.pdf',
+        relativePath: 'books/ddia.pdf',
+        workspaceId: 'ws-books',
+        annotation: {
+          id: 'ann_lsm',
+          kind: 'highlight',
+          page: 47,
+          color: 'green',
+          rects: [{ x: 0.1, y: 0.3, w: 0.7, h: 0.03 }],
+          quote: 'LSM-trees are typically able to sustain higher write throughput than B-trees.',
+          comment: '顺序写追加日志 vs 随机页写',
+          createdAt: 1_760_000_000_000,
+          updatedAt: 1_760_000_000_000
+        }
+      }
+    ]
+  }
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write'],
+    requests: {
+      'pdf.getSnapshot': () => snapshot,
+      'pdf.openDocument': (input) => {
+        openCalls.push(input)
+        return { opened: true }
+      },
+      'pdf.updateDocMeta': (input) => {
+        metaCalls.push(input)
+        doc.completed = Boolean((input as { completed?: boolean }).completed)
+        return { summary: doc }
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+
+  // Press hero "继续阅读" button
+  await view.press({ role: 'button', text: '继续阅读' })
+  assert.equal(openCalls.length, 1)
+  assert.deepEqual(openCalls[0], {
+    docId: 'sha_123456',
+    workspaceId: 'ws-books',
+    relativePath: 'books/ddia.pdf',
+    page: 47,
+    scrollRatio: 0.42
+  })
+
+  // Switch to annotations tab and jump to annotation
+  await view.select({ label: 'PDF 管理标签页' }, 'notes')
+  await view.press({ role: 'button', text: '跳转定位' })
+  assert.equal(openCalls.length, 2)
+  assert.deepEqual(openCalls[1], {
+    docId: 'sha_123456',
+    workspaceId: 'ws-books',
+    relativePath: 'books/ddia.pdf',
+    page: 47,
+    annotationId: 'ann_lsm'
+  })
+
+  // Switch back to progress tab and mark completed
+  await view.select({ label: 'PDF 管理标签页' }, 'progress')
+  await view.press({ role: 'button', text: '标记读完' })
+  assert.equal(metaCalls.length, 1)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})

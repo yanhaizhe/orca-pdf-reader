@@ -1,0 +1,857 @@
+// Plugin background worker: scans workspace PDFs, manages atomic progress & annotation storage,
+// serves custom editor & sidebar panel RPCs, handles palette commands, and updates the status bar.
+import { createHash } from 'node:crypto'
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { basename, extname, join, relative, sep } from 'node:path'
+import type { OrcaWorkerApi } from 'orca/worker'
+import type {
+  LibrarySnapshot,
+  ResolveDocumentInput,
+  ResolveDocumentOutput,
+  UpdateProgressInput
+} from './protocol'
+import {
+  cleanJson,
+  computeProgressPercent,
+  deriveDocId,
+  docStorageKey,
+  exportAnnotationsToMarkdown,
+  findMatchingDoc,
+  parseDocAnnotations,
+  parseLibraryIndex,
+  STORAGE_INDEX_KEY,
+  type AnnotationSummaryItem,
+  type DocAnnotationsData,
+  type DocSummary,
+  type LibraryIndex,
+  type ReadingTheme,
+  type WorkspacePdfFile,
+  type ZoomMode
+} from './types'
+
+const MAX_PDF_SCAN_BYTES = 64 * 1024 * 1024
+const MAX_SCAN_DEPTH = 6
+const MAX_SCANNED_PDFS = 150
+const SKIPPED_SCAN_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.orca',
+  'dist',
+  'build',
+  'out',
+  'target',
+  'coverage',
+  '.next',
+  '.nuxt',
+  '.venv',
+  'venv'
+])
+
+/** Cache `${absPath}:${size}:${mtimeMs}` -> sha256 to avoid rehashing unchanged workspace PDFs. */
+const fileHashCache = new Map<string, string>()
+
+function isRemoteOrUnsupportedPath(hostId: string | null, wsPath: string): boolean {
+  if (hostId !== null && hostId !== 'local') {
+    return true
+  }
+  const lower = wsPath.toLowerCase()
+  return (
+    lower.startsWith('\\\\wsl.localhost\\') ||
+    lower.startsWith('\\\\wsl$\\') ||
+    lower.startsWith('//wsl.localhost/')
+  )
+}
+
+async function computeFileSha256(absPath: string, size: number, mtimeMs: number): Promise<string | null> {
+  const cacheKey = `${absPath}:${size}:${Math.floor(mtimeMs)}`
+  const cached = fileHashCache.get(cacheKey)
+  if (cached) {
+    return cached
+  }
+  try {
+    const bytes = await readFile(absPath)
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    if (fileHashCache.size > 500) {
+      fileHashCache.clear()
+    }
+    fileHashCache.set(cacheKey, sha256)
+    return sha256
+  } catch {
+    return null
+  }
+}
+
+async function scanDirectoryForPdfs(
+  rootPath: string,
+  workspaceId: string,
+  workspaceName: string,
+  index: LibraryIndex
+): Promise<WorkspacePdfFile[]> {
+  const results: WorkspacePdfFile[] = []
+
+  async function walk(currentDir: string, depth: number): Promise<void> {
+    if (depth > MAX_SCAN_DEPTH || results.length >= MAX_SCANNED_PDFS) {
+      return
+    }
+    let entries
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (results.length >= MAX_SCANNED_PDFS) {
+        return
+      }
+      if (entry.name.startsWith('.')) {
+        continue
+      }
+      const fullPath = join(currentDir, entry.name)
+      if (entry.isDirectory()) {
+        if (!SKIPPED_SCAN_DIRS.has(entry.name)) {
+          await walk(fullPath, depth + 1)
+        }
+      } else if (entry.isFile() && extname(entry.name).toLowerCase() === '.pdf') {
+        try {
+          const info = await stat(fullPath)
+          if (!info.isFile() || info.size <= 0 || info.size > MAX_PDF_SCAN_BYTES) {
+            continue
+          }
+          const sha256 = await computeFileSha256(fullPath, info.size, info.mtimeMs)
+          if (!sha256) {
+            continue
+          }
+          const relPath = relative(rootPath, fullPath).split(sep).join('/')
+          const matched = findMatchingDoc(index, sha256)
+          results.push({
+            workspaceId,
+            workspaceName,
+            relativePath: relPath,
+            fileName: entry.name,
+            sizeBytes: info.size,
+            mtimeMs: info.mtimeMs,
+            sha256,
+            docId: matched?.docId ?? null
+          })
+        } catch {
+          // Skip unreadable files quietly.
+        }
+      }
+    }
+  }
+
+  await walk(rootPath, 0)
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relativePath.localeCompare(b.relativePath))
+  return results
+}
+
+function defaultZoomFromSetting(settingValue: unknown): { zoomMode: ZoomMode; zoomScale: number } {
+  if (settingValue === 'fit-page') {
+    return { zoomMode: 'fit-page', zoomScale: 1 }
+  }
+  if (settingValue === '100' || settingValue === '125' || settingValue === '150') {
+    return { zoomMode: 'custom', zoomScale: Number(settingValue) / 100 }
+  }
+  return { zoomMode: 'fit-width', zoomScale: 1 }
+}
+
+function truncateLabel(value: string, maxChars: number): string {
+  if (value.length <= maxChars) {
+    return value
+  }
+  return `${value.slice(0, Math.max(1, maxChars - 1))}…`
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  let mutationChain: Promise<void> = Promise.resolve()
+  let cachedWorkspacePdfs: WorkspacePdfFile[] = []
+  let cachedWorkspaceId: string | null = null
+  let cachedWorkspaceName: string | null = null
+
+  function serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = mutationChain.then(fn, fn)
+    mutationChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  function toPlainJson(value: unknown): import('orca/host').JsonValue {
+    return cleanJson(value) as import('orca/host').JsonValue
+  }
+
+  function registerHandler<K extends keyof import('orca').PluginRequests>(
+    name: K,
+    handler: (
+      input: import('orca').PluginRequestInput<K>,
+      context: import('orca/worker').PanelRequestContext
+    ) => Promise<import('orca').PluginRequestOutput<K>>
+  ): void {
+    orca.panels.handle(name, async (input, context) => {
+      const out = await handler(input, context)
+      return cleanJson(out)
+    })
+  }
+
+  function postEvent<K extends keyof import('orca').PluginPanelEvents>(
+    event: K,
+    payload: import('orca').PluginPanelEvents[K]
+  ): void {
+    orca.panels.post(event, cleanJson(payload))
+  }
+
+  async function readIndex(): Promise<LibraryIndex> {
+    const raw = await orca.storage.get(STORAGE_INDEX_KEY)
+    return parseLibraryIndex(raw)
+  }
+
+  async function writeIndex(index: LibraryIndex): Promise<void> {
+    await orca.storage.set(STORAGE_INDEX_KEY, toPlainJson(index))
+  }
+
+  async function readDocData(docId: string): Promise<DocAnnotationsData> {
+    const raw = await orca.storage.get(docStorageKey(docId))
+    return parseDocAnnotations(docId, raw)
+  }
+
+  async function writeDocData(data: DocAnnotationsData): Promise<void> {
+    await orca.storage.set(docStorageKey(data.docId), toPlainJson(data))
+  }
+
+  async function refreshStatusBar(index?: LibraryIndex): Promise<void> {
+    if (!orca.host.has('statusBar.update')) {
+      return
+    }
+    const current = index ?? (await readIndex())
+    const activeDoc =
+      (current.lastActiveDocId ? current.docs[current.lastActiveDocId] : undefined) ??
+      Object.values(current.docs).sort((a, b) => b.lastReadAt - a.lastReadAt)[0]
+
+    if (!activeDoc) {
+      const count = cachedWorkspacePdfs.length
+      await orca.host
+        .call('statusBar.update', {
+          id: 'reading-progress',
+          icon: 'book',
+          text: count > 0 ? `PDF (${count})` : 'PDF',
+          tone: 'neutral',
+          tooltip: count > 0 ? `当前工作区发现 ${count} 个 PDF 文件` : 'PDF 阅读器与批注',
+          visible: true
+        })
+        .catch(() => undefined)
+      return
+    }
+
+    const pct = computeProgressPercent(activeDoc)
+    const displayTitle = activeDoc.customTitle || activeDoc.fileName || activeDoc.title || 'PDF'
+    const shortName = truncateLabel(displayTitle.replace(/\.pdf$/i, ''), 22)
+    const statusText = truncateLabel(
+      `${shortName} · ${activeDoc.currentPage}/${activeDoc.totalPages} (${pct}%)`,
+      62
+    )
+    const tooltip = truncateLabel(
+      `继续阅读《${displayTitle}》— 第 ${activeDoc.currentPage}/${activeDoc.totalPages} 页 (${pct}%) · 批注 ${activeDoc.annotationCount} 处 · 书签 ${activeDoc.bookmarkCount} 个`,
+      250
+    )
+
+    await orca.host
+      .call('statusBar.update', {
+        id: 'reading-progress',
+        icon: 'book',
+        text: statusText,
+        tone: activeDoc.completed ? 'success' : 'accent',
+        tooltip,
+        visible: true
+      })
+      .catch(() => undefined)
+  }
+
+  async function refreshWorkspaceScan(force = false): Promise<{
+    workspaceId: string | null
+    workspaceName: string | null
+    pdfs: WorkspacePdfFile[]
+  }> {
+    let focusedId: string | null = null
+    let focusedName: string | null = null
+    try {
+      const ctx = await orca.host.call('workspace.readContext')
+      focusedId = ctx?.workspaceId ?? null
+      focusedName = ctx?.displayName ?? null
+    } catch {
+      return { workspaceId: null, workspaceName: null, pdfs: [] }
+    }
+
+    if (!focusedId) {
+      cachedWorkspaceId = null
+      cachedWorkspaceName = null
+      cachedWorkspacePdfs = []
+      return { workspaceId: null, workspaceName: null, pdfs: [] }
+    }
+
+    if (!force && focusedId === cachedWorkspaceId && cachedWorkspacePdfs.length > 0) {
+      return {
+        workspaceId: cachedWorkspaceId,
+        workspaceName: cachedWorkspaceName,
+        pdfs: cachedWorkspacePdfs
+      }
+    }
+
+    let wsPath: string | null = null
+    let hostId: string | null = null
+    try {
+      const list = await orca.host.call('workspace.list')
+      const row = list.workspaces.find((w) => w.id === focusedId)
+      if (row) {
+        wsPath = row.path
+        hostId = row.hostId
+        focusedName = row.name || focusedName
+      }
+    } catch {
+      wsPath = null
+    }
+
+    const index = await readIndex()
+    if (!wsPath || isRemoteOrUnsupportedPath(hostId, wsPath)) {
+      cachedWorkspaceId = focusedId
+      cachedWorkspaceName = focusedName
+      cachedWorkspacePdfs = []
+      return { workspaceId: focusedId, workspaceName: focusedName, pdfs: [] }
+    }
+
+    const scanned = await scanDirectoryForPdfs(wsPath, focusedId, focusedName ?? basename(wsPath), index)
+
+    // Backfill filenames/paths into existing DocSummary records matched by sha256.
+    await serialize(async () => {
+      const latest = await readIndex()
+      let dirty = false
+      for (const pdf of scanned) {
+        const matched = findMatchingDoc(latest, pdf.sha256)
+        if (matched) {
+          pdf.docId = matched.docId
+          if (
+            matched.relativePath !== pdf.relativePath ||
+            matched.fileName !== pdf.fileName ||
+            matched.workspaceId !== pdf.workspaceId
+          ) {
+            matched.relativePath = pdf.relativePath
+            matched.fileName = pdf.fileName
+            matched.workspaceId = pdf.workspaceId
+            if (!matched.customTitle && (!matched.title || matched.title.startsWith('PDF '))) {
+              matched.title = pdf.fileName.replace(/\.pdf$/i, '')
+            }
+            dirty = true
+          }
+        }
+      }
+      if (dirty) {
+        await writeIndex(latest)
+      }
+    })
+
+    cachedWorkspaceId = focusedId
+    cachedWorkspaceName = focusedName
+    cachedWorkspacePdfs = scanned
+    return { workspaceId: focusedId, workspaceName: focusedName, pdfs: scanned }
+  }
+
+  async function collectRecentAnnotations(
+    index: LibraryIndex,
+    limit = 60
+  ): Promise<AnnotationSummaryItem[]> {
+    const docs = Object.values(index.docs)
+      .filter((d) => d.annotationCount > 0)
+      .sort((a, b) => b.lastReadAt - a.lastReadAt)
+      .slice(0, 20)
+
+    const items: AnnotationSummaryItem[] = []
+    for (const doc of docs) {
+      const data = await readDocData(doc.docId)
+      const docTitle = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
+      for (const annotation of data.annotations) {
+        items.push({
+          docId: doc.docId,
+          docTitle,
+          relativePath: doc.relativePath,
+          workspaceId: doc.workspaceId,
+          annotation
+        })
+      }
+    }
+    items.sort((a, b) => b.annotation.updatedAt - a.annotation.updatedAt)
+    return items.slice(0, limit)
+  }
+
+  function notifyPanels(index: LibraryIndex, updatedDocId?: string): void {
+    postEvent('pdf.libraryChanged', {
+      lastActiveDocId: index.lastActiveDocId,
+      ...(updatedDocId !== undefined ? { updatedDocId } : {})
+    })
+  }
+
+  // RPC 1: Get snapshot for sidebar panel
+  registerHandler('pdf.getSnapshot', async (input): Promise<LibrarySnapshot> => {
+    const ws = await refreshWorkspaceScan(Boolean(input?.rescan))
+    const index = await readIndex()
+    const recentAnnotations = await collectRecentAnnotations(index)
+    await refreshStatusBar(index)
+    return {
+      workspaceId: ws.workspaceId,
+      workspaceName: ws.workspaceName,
+      index,
+      workspacePdfs: ws.pdfs,
+      recentAnnotations
+    }
+  })
+
+  // RPC 2: Resolve or create document record when custom editor loads a PDF
+  registerHandler(
+    'pdf.resolveDocument',
+    async (input: ResolveDocumentInput): Promise<ResolveDocumentOutput> => {
+      if (cachedWorkspacePdfs.length === 0) {
+        await refreshWorkspaceScan(false).catch(() => undefined)
+      }
+
+      return serialize(async () => {
+        const index = await readIndex()
+        const matchedFile = cachedWorkspacePdfs.find((f) => f.sha256 === input.sha256)
+        let summary = findMatchingDoc(index, input.sha256, input.pdfFingerprint, input.totalPages)
+
+        const defaultZoomSetting = await orca.settings.get('defaultZoom').catch(() => 'fit-width')
+        const defaultThemeSetting = (await orca.settings
+          .get('readingTheme')
+          .catch(() => 'original')) as ReadingTheme
+        const zoomDefaults = defaultZoomFromSetting(defaultZoomSetting)
+        const now = Date.now()
+
+        if (!summary) {
+          const docId = deriveDocId(input.sha256, input.pdfFingerprint)
+          const cleanMetaTitle = input.metadataTitle?.trim()
+          const fallbackName = matchedFile
+            ? matchedFile.fileName.replace(/\.pdf$/i, '')
+            : cleanMetaTitle || `PDF ${input.sha256.slice(0, 8)}`
+
+          summary = {
+            docId,
+            sha256: input.sha256,
+            knownHashes: [input.sha256],
+            pdfFingerprint: input.pdfFingerprint,
+            title: fallbackName,
+            author: input.metadataAuthor?.trim() || undefined,
+            fileName: matchedFile?.fileName,
+            relativePath: matchedFile?.relativePath,
+            workspaceId: matchedFile?.workspaceId ?? cachedWorkspaceId ?? undefined,
+            totalPages: Math.max(1, input.totalPages),
+            currentPage: 1,
+            furthestPage: 1,
+            scrollRatio: 0,
+            zoomMode: zoomDefaults.zoomMode,
+            zoomScale: zoomDefaults.zoomScale,
+            rotation: 0,
+            readingTheme: defaultThemeSetting || 'original',
+            annotationCount: 0,
+            bookmarkCount: 0,
+            totalReadingSeconds: 0,
+            lastReadAt: now,
+            completed: false
+          }
+          index.docs[docId] = summary
+        } else {
+          summary.sha256 = input.sha256
+          if (!Array.isArray(summary.knownHashes)) {
+            summary.knownHashes = [input.sha256]
+          } else if (!summary.knownHashes.includes(input.sha256)) {
+            summary.knownHashes = [...summary.knownHashes.slice(-15), input.sha256]
+          }
+          if (input.pdfFingerprint && !summary.pdfFingerprint) {
+            summary.pdfFingerprint = input.pdfFingerprint
+          }
+          if (input.totalPages > 0) {
+            summary.totalPages = input.totalPages
+            summary.currentPage = Math.min(summary.currentPage, input.totalPages)
+            summary.furthestPage = Math.min(Math.max(1, summary.furthestPage), input.totalPages)
+          }
+          if (matchedFile) {
+            summary.fileName = matchedFile.fileName
+            summary.relativePath = matchedFile.relativePath
+            summary.workspaceId = matchedFile.workspaceId
+            matchedFile.docId = summary.docId
+          }
+          if (input.metadataAuthor?.trim() && !summary.author) {
+            summary.author = input.metadataAuthor.trim()
+          }
+          summary.lastReadAt = now
+          index.docs[summary.docId] = summary
+        }
+
+        const data = await readDocData(summary.docId)
+        summary.annotationCount = data.annotations.length
+        summary.bookmarkCount = data.bookmarks.length
+        index.lastActiveDocId = summary.docId
+
+        // Consume matching pendingJump if it was requested within the last 30 seconds.
+        let pendingJump = index.pendingJump ?? null
+        if (pendingJump) {
+          const fresh = now - pendingJump.requestedAt < 30_000
+          const matchesDoc =
+            pendingJump.docId === summary.docId || pendingJump.sha256 === input.sha256
+          if (fresh && matchesDoc) {
+            index.pendingJump = null
+          } else {
+            if (!fresh) {
+              index.pendingJump = null
+            }
+            pendingJump = null
+          }
+        }
+
+        await writeIndex(index)
+        await refreshStatusBar(index)
+        notifyPanels(index, summary.docId)
+
+        return { summary, data, pendingJump }
+      })
+    }
+  )
+
+  // RPC 3: Persist reading progress
+  registerHandler('pdf.updateProgress', async (input: UpdateProgressInput) => {
+    return serialize(async () => {
+      const index = await readIndex()
+      const existing = index.docs[input.docId]
+      if (!existing) {
+        throw Object.assign(new Error(`Unknown document: ${input.docId}`), {
+          code: 'invalid_params'
+        })
+      }
+
+      const totalPages =
+        input.totalPages && input.totalPages > 0 ? input.totalPages : existing.totalPages
+      const clampedPage = Math.max(1, Math.min(totalPages, Math.round(input.currentPage || 1)))
+      const clampedRatio = Math.max(0, Math.min(1, Number(input.scrollRatio) || 0))
+      const deltaSec = Math.max(0, Math.min(300, Math.round(input.readingDeltaSeconds ?? 0)))
+
+      existing.totalPages = totalPages
+      existing.currentPage = clampedPage
+      existing.furthestPage = Math.max(existing.furthestPage || 1, clampedPage)
+      existing.scrollRatio = clampedRatio
+      if (input.sha256) {
+        existing.sha256 = input.sha256
+        if (!existing.knownHashes.includes(input.sha256)) {
+          existing.knownHashes = [...existing.knownHashes.slice(-15), input.sha256]
+        }
+      }
+      if (input.zoomMode) {
+        existing.zoomMode = input.zoomMode
+      }
+      if (typeof input.zoomScale === 'number' && input.zoomScale > 0) {
+        existing.zoomScale = input.zoomScale
+      }
+      if (input.rotation !== undefined) {
+        existing.rotation = input.rotation
+      }
+      if (input.readingTheme) {
+        existing.readingTheme = input.readingTheme
+      }
+      if (deltaSec > 0) {
+        existing.totalReadingSeconds = (existing.totalReadingSeconds || 0) + deltaSec
+      }
+      if (input.completed !== undefined) {
+        existing.completed = input.completed
+      } else if (clampedPage >= totalPages && totalPages > 0 && clampedRatio >= 0.85) {
+        existing.completed = true
+      }
+      existing.lastReadAt = Date.now()
+      index.lastActiveDocId = existing.docId
+
+      await writeIndex(index)
+      await refreshStatusBar(index)
+      notifyPanels(index, existing.docId)
+      return { summary: existing }
+    })
+  })
+
+  // RPC 4: Save annotations and/or bookmarks
+  registerHandler('pdf.saveDocData', async ({ docId, annotations, bookmarks }) => {
+    return serialize(async () => {
+      const index = await readIndex()
+      const summary = index.docs[docId]
+      if (!summary) {
+        throw Object.assign(new Error(`Unknown document: ${docId}`), { code: 'invalid_params' })
+      }
+      const current = await readDocData(docId)
+      const nextData: DocAnnotationsData = {
+        docId,
+        annotations: annotations !== undefined ? annotations : current.annotations,
+        bookmarks: bookmarks !== undefined ? bookmarks : current.bookmarks
+      }
+      await writeDocData(nextData)
+
+      summary.annotationCount = nextData.annotations.length
+      summary.bookmarkCount = nextData.bookmarks.length
+      summary.lastReadAt = Date.now()
+      index.lastActiveDocId = docId
+
+      await writeIndex(index)
+      await refreshStatusBar(index)
+      notifyPanels(index, docId)
+      return { summary, data: nextData }
+    })
+  })
+
+  // RPC 5: Register newly baked PDF SHA-256 hash so reloading keeps progress & annotations
+  registerHandler('pdf.registerBakedHash', async ({ docId, newSha256 }) => {
+    return serialize(async () => {
+      const index = await readIndex()
+      const summary = index.docs[docId] ?? null
+      if (!summary) {
+        return { summary: null }
+      }
+      summary.sha256 = newSha256
+      if (!summary.knownHashes.includes(newSha256)) {
+        summary.knownHashes = [...summary.knownHashes.slice(-15), newSha256]
+      }
+      await writeIndex(index)
+      return { summary }
+    })
+  })
+
+  // RPC 6: Update custom title / completion / reset progress
+  registerHandler(
+    'pdf.updateDocMeta',
+    async ({ docId, customTitle, completed, resetProgress }) => {
+      return serialize(async () => {
+        const index = await readIndex()
+        const summary = index.docs[docId] ?? null
+        if (!summary) {
+          return { summary: null }
+        }
+        if (customTitle !== undefined) {
+          const trimmed = customTitle.trim()
+          summary.customTitle = trimmed || undefined
+        }
+        if (completed !== undefined) {
+          summary.completed = completed
+        }
+        if (resetProgress) {
+          summary.currentPage = 1
+          summary.furthestPage = 1
+          summary.scrollRatio = 0
+          summary.completed = false
+        }
+        summary.lastReadAt = Date.now()
+        await writeIndex(index)
+        await refreshStatusBar(index)
+        notifyPanels(index, docId)
+        return { summary }
+      })
+    }
+  )
+
+  // RPC 7: Remove saved document record
+  registerHandler('pdf.removeDocRecord', async ({ docId }) => {
+    return serialize(async () => {
+      const index = await readIndex()
+      const existed = Boolean(index.docs[docId])
+      delete index.docs[docId]
+      if (index.lastActiveDocId === docId) {
+        const newest = Object.values(index.docs).sort((a, b) => b.lastReadAt - a.lastReadAt)[0]
+        index.lastActiveDocId = newest?.docId ?? null
+      }
+      await orca.storage.delete(docStorageKey(docId))
+      for (const f of cachedWorkspacePdfs) {
+        if (f.docId === docId) {
+          f.docId = null
+        }
+      }
+      await writeIndex(index)
+      await refreshStatusBar(index)
+      notifyPanels(index)
+      return { removed: existed }
+    })
+  })
+
+  // RPC 8: Open a PDF in Orca's editor tab & jump to page/annotation
+  registerHandler('pdf.openDocument', async (input) => {
+    const index = await readIndex()
+    const summary = input.docId ? index.docs[input.docId] : undefined
+    let targetWorkspaceId = input.workspaceId ?? summary?.workspaceId ?? cachedWorkspaceId
+    let targetRelativePath = input.relativePath ?? summary?.relativePath
+
+    if (!targetRelativePath && summary) {
+      if (cachedWorkspacePdfs.length === 0) {
+        await refreshWorkspaceScan(false).catch(() => undefined)
+      }
+      const byHash = cachedWorkspacePdfs.find(
+        (f) => f.sha256 === summary.sha256 || summary.knownHashes.includes(f.sha256)
+      )
+      if (byHash) {
+        targetWorkspaceId = byHash.workspaceId
+        targetRelativePath = byHash.relativePath
+      }
+    }
+
+    if (!targetWorkspaceId) {
+      const ctx = await orca.host.call('workspace.readContext').catch(() => null)
+      targetWorkspaceId = ctx?.workspaceId ?? null
+    }
+
+    const jumpPage = input.page ?? summary?.currentPage ?? 1
+    const jumpRatio = input.scrollRatio ?? (input.page ? 0 : (summary?.scrollRatio ?? 0))
+
+    await serialize(async () => {
+      const latest = await readIndex()
+      latest.pendingJump = {
+        docId: input.docId ?? summary?.docId,
+        sha256: summary?.sha256,
+        page: jumpPage,
+        scrollRatio: jumpRatio,
+        annotationId: input.annotationId,
+        requestedAt: Date.now()
+      }
+      await writeIndex(latest)
+    })
+
+    // Broadcast immediately in case the tab is already open in Orca.
+    postEvent('pdf.navigate', {
+      docId: input.docId ?? summary?.docId,
+      sha256: summary?.sha256,
+      page: jumpPage,
+      scrollRatio: jumpRatio,
+      annotationId: input.annotationId
+    })
+
+    if (!targetWorkspaceId || !targetRelativePath) {
+      return {
+        opened: false,
+        reason: '未在当前工作区找到该 PDF 文件路径，请在文件树中直接点击打开。'
+      }
+    }
+
+    try {
+      await orca.host.call('editor.open', {
+        workspaceId: targetWorkspaceId,
+        path: targetRelativePath
+      })
+      return { opened: true }
+    } catch (err) {
+      return {
+        opened: false,
+        reason: err instanceof Error ? err.message : '无法在编辑器中打开该文件'
+      }
+    }
+  })
+
+  // RPC 9: Export Markdown notes for one document or all documents
+  registerHandler('pdf.exportMarkdown', async ({ docId }) => {
+    const index = await readIndex()
+    if (docId && index.docs[docId]) {
+      const doc = index.docs[docId]
+      const data = await readDocData(docId)
+      const baseName = (doc.customTitle || doc.fileName || doc.title || 'pdf-notes')
+        .replace(/\.pdf$/i, '')
+        .replace(/[\\/:*?"<>|]+/g, '-')
+      return {
+        markdown: exportAnnotationsToMarkdown(doc, data),
+        suggestedName: `${baseName}-notes.md`
+      }
+    }
+
+    const docs = Object.values(index.docs).sort((a, b) => b.lastReadAt - a.lastReadAt)
+    const sections: string[] = []
+    for (const doc of docs) {
+      const data = await readDocData(doc.docId)
+      if (data.annotations.length > 0 || data.bookmarks.length > 0 || doc.currentPage > 1) {
+        sections.push(exportAnnotationsToMarkdown(doc, data))
+      }
+    }
+    return {
+      markdown:
+        sections.length > 0
+          ? sections.join('\n---\n\n')
+          : '# PDF 阅读笔记\n\n_暂无阅读进度与批注记录。_\n',
+      suggestedName: 'orca-pdf-reading-notes.md'
+    }
+  })
+
+  // Command 1: Resume last-read PDF
+  orca.commands.register('pdfReader.resumeLast', async () => {
+    const ws = await refreshWorkspaceScan(false)
+    const index = await readIndex()
+    const candidates = Object.values(index.docs).sort((a, b) => b.lastReadAt - a.lastReadAt)
+    const active =
+      (index.lastActiveDocId ? index.docs[index.lastActiveDocId] : undefined) ?? candidates[0]
+
+    if (active) {
+      const matched =
+        (active.relativePath && active.workspaceId
+          ? { workspaceId: active.workspaceId, relativePath: active.relativePath }
+          : undefined) ??
+        ws.pdfs.find(
+          (f) => f.sha256 === active.sha256 || active.knownHashes.includes(f.sha256)
+        )
+
+      if (matched && matched.workspaceId && matched.relativePath) {
+        await serialize(async () => {
+          const latest = await readIndex()
+          latest.pendingJump = {
+            docId: active.docId,
+            sha256: active.sha256,
+            page: active.currentPage,
+            scrollRatio: active.scrollRatio,
+            requestedAt: Date.now()
+          }
+          await writeIndex(latest)
+        })
+        postEvent('pdf.navigate', {
+          docId: active.docId,
+          sha256: active.sha256,
+          page: active.currentPage,
+          scrollRatio: active.scrollRatio
+        })
+        await orca.host.call('editor.open', {
+          workspaceId: matched.workspaceId,
+          path: matched.relativePath
+        })
+        const pct = computeProgressPercent(active)
+        return `已继续打开《${active.customTitle || active.fileName || active.title}》（第 ${active.currentPage}/${active.totalPages} 页 · ${pct}%）`
+      }
+    }
+
+    if (ws.pdfs.length > 0 && ws.workspaceId) {
+      const first = ws.pdfs[0]
+      await orca.host.call('editor.open', {
+        workspaceId: ws.workspaceId,
+        path: first.relativePath
+      })
+      return `已打开《${first.fileName}》`
+    }
+
+    return '当前工作区暂未找到可继续阅读的 PDF 文件。'
+  })
+
+  // Command 2: Rescan workspace PDFs
+  orca.commands.register('pdfReader.scanWorkspace', async () => {
+    const ws = await refreshWorkspaceScan(true)
+    const index = await readIndex()
+    await refreshStatusBar(index)
+    notifyPanels(index)
+    return ws.workspaceId
+      ? `已在工作区「${ws.workspaceName ?? ws.workspaceId}」扫描到 ${ws.pdfs.length} 个 PDF 文件`
+      : '当前未聚焦任何工作区。'
+  })
+
+  // Event: Focused workspace changed
+  orca.events.on('workspace.changed', async () => {
+    await refreshWorkspaceScan(true).catch(() => undefined)
+    const index = await readIndex()
+    await refreshStatusBar(index)
+    notifyPanels(index)
+  })
+
+  // Initialize status bar asynchronously on worker startup.
+  void (async () => {
+    await refreshWorkspaceScan(false).catch(() => undefined)
+    await refreshStatusBar().catch(() => undefined)
+  })()
+}

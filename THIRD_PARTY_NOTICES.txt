@@ -1,0 +1,21 @@
+Third-Party Notices
+
+This plugin bundles the following third-party libraries and assets for fully
+offline PDF rendering and annotation inside Orca's isolated plugin frame:
+
+1. pdfjs-dist v4.10.38 (vendor/pdfjs/)
+   - License: Apache License 2.0
+   - Source: https://github.com/mozilla/pdf.js
+   - Includes Adobe CMap data in vendor/pdfjs/cmaps/ (stored as base64-encoded
+     text `.bcmap.txt` files for marketplace compatibility) under the BSD-style
+     license at vendor/pdfjs/cmaps/LICENSE.
+   - Includes Foxit and Liberation standard fonts in vendor/pdfjs/standard_fonts/
+     (stored as base64-encoded text `.pfb.txt` / `.ttf.txt` files for
+     marketplace compatibility) under vendor/pdfjs/standard_fonts/LICENSE_FOXIT
+     and vendor/pdfjs/standard_fonts/LICENSE_LIBERATION.
+
+2. pdf-lib (vendor/pdflib/)
+   - License: MIT License
+   - Source: https://github.com/Hopding/pdf-lib
+   - Includes bundled tslib helpers licensed under the Apache License 2.0
+     (Microsoft Corporation).

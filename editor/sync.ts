@@ -20,9 +20,21 @@ import {
 } from '../src/types'
 
 export async function sha256HexFromBytes(bytes: Uint8Array | ArrayBuffer): Promise<string> {
-  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-  const copy = view.slice()
-  const digest = await crypto.subtle.digest('SHA-256', copy.buffer)
+  let buffer: ArrayBuffer
+  if (bytes instanceof Uint8Array) {
+    if (
+      bytes.buffer instanceof ArrayBuffer &&
+      bytes.byteOffset === 0 &&
+      bytes.byteLength === bytes.buffer.byteLength
+    ) {
+      buffer = bytes.buffer
+    } else {
+      buffer = bytes.slice().buffer
+    }
+  } else {
+    buffer = bytes
+  }
+  const digest = await crypto.subtle.digest('SHA-256', buffer)
   const arr = new Uint8Array(digest)
   let hex = ''
   for (let i = 0; i < arr.length; i += 1) {
@@ -227,8 +239,7 @@ export async function connectPdfBytesDocument(): Promise<BytesEditorController> 
       ? new Uint8Array(initial.content.bytes).slice()
       : new TextEncoder().encode(initial.content.text)
 
-  let pendingBytes: Uint8Array | null = null
-  let inFlight: Promise<void> | null = null
+  let writeChain: Promise<void> = Promise.resolve()
   const listeners = new Set<(bytes: Uint8Array, readOnly: boolean) => void>()
 
   const sendEdit = async (bytesToSend: Uint8Array): Promise<void> => {
@@ -260,14 +271,7 @@ export async function connectPdfBytesDocument(): Promise<BytesEditorController> 
   })
 
   const subFlush = orca.on('editor.flush', async () => {
-    if (inFlight) {
-      await inFlight
-    }
-    if (pendingBytes) {
-      const next = pendingBytes
-      pendingBytes = null
-      await sendEdit(next)
-    }
+    await writeChain
   })
 
   return {
@@ -280,16 +284,13 @@ export async function connectPdfBytesDocument(): Promise<BytesEditorController> 
     get bytes() {
       return currentBytes
     },
-    async applyPdfBytes(nextBytes: Uint8Array): Promise<void> {
-      pendingBytes = nextBytes
-      const job = sendEdit(nextBytes).finally(() => {
-        if (inFlight === job) {
-          inFlight = null
-        }
-      })
-      inFlight = job
-      pendingBytes = null
-      await job
+    applyPdfBytes(nextBytes: Uint8Array): Promise<void> {
+      const job = writeChain.then(() => sendEdit(nextBytes))
+      writeChain = job.then(
+        () => undefined,
+        () => undefined
+      )
+      return job
     },
     onExternalBytes(listener) {
       listeners.add(listener)

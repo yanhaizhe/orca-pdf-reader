@@ -32,6 +32,17 @@ export interface RenderTask {
   cancel(): void
 }
 
+export interface PDFAnnotationData {
+  id?: string
+  subtype?: string
+  rect?: [number, number, number, number]
+  url?: string
+  unsafeUrl?: string
+  dest?: string | unknown[] | null
+  titleObj?: { str?: string }
+  contentsObj?: { str?: string }
+}
+
 export interface PDFPageProxy {
   pageNumber: number
   rotate: number
@@ -41,8 +52,10 @@ export interface PDFPageProxy {
     canvasContext: CanvasRenderingContext2D
     viewport: PageViewport
     transform?: number[]
+    annotationMode?: number
   }): RenderTask
   getTextContent(): Promise<TextContent>
+  getAnnotations(params?: { intent?: string }): Promise<PDFAnnotationData[]>
   cleanup(): void
 }
 
@@ -87,6 +100,7 @@ export const GlobalWorkerOptions: {
 
 export function getDocument(params: {
   data: Uint8Array | ArrayBuffer
+  password?: string
   cMapUrl?: string
   cMapPacked?: boolean
   standardFontDataUrl?: string
@@ -105,6 +119,18 @@ export function getDocument(params: {
   isEvalSupported?: boolean
   verbosity?: number
 }): PDFDocumentLoadingTask
+
+export const AnnotationMode: {
+  DISABLE: number
+  ENABLE: number
+  ENABLE_FORMS: number
+  ENABLE_STORAGE: number
+}
+
+export const PasswordResponses: {
+  NEED_PASSWORD: number
+  INCORRECT_PASSWORD: number
+}
 
 export class TextLayer {
   constructor(params: {

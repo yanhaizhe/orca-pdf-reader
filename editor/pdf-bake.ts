@@ -1,6 +1,7 @@
 // Idempotently writes plugin annotations as standard ISO 32000 PDF /Annots dictionaries
-// (/Highlight, /Underline, /StrikeOut, /Text, /Square, /Ink) so macOS Preview, Acrobat, Chrome,
-// and Zotero display interactive annotations & comments, and re-baking updates/deletes cleanly.
+// (/Highlight, /Underline, /StrikeOut, /Text, /Square, /Ink) with full support for intrinsic
+// page /Rotate and CropBox origins, plus in-memory stripping so PDF.js never double-renders
+// Orca-managed annotations over the interactive annotation layer.
 import {
   PDFArray,
   PDFDict,
@@ -16,45 +17,92 @@ import {
   type NormalizedRect,
   type PdfAnnotation
 } from '../src/types'
+import { clamp, containsAsciiSequence, normalizeRotation, type PageRotation } from './coords'
 
 const ORCA_ANNOT_PREFIX = 'orca:'
 
-function clamp01(value: number): number {
-  if (!Number.isFinite(value)) {
-    return 0
-  }
-  return Math.max(0, Math.min(1, value))
+interface PageBox {
+  x: number
+  y: number
+  width: number
+  height: number
+  rotation: PageRotation
 }
 
-function normRectToPdfRect(
+function getPageBox(page: import('../vendor/pdflib/pdf-lib.mjs').PDFPage): PageBox {
+  const crop = page.getCropBox()
+  const fallback = page.getSize()
+  const width = crop && crop.width > 0 ? crop.width : fallback.width
+  const height = crop && crop.height > 0 ? crop.height : fallback.height
+  const x = crop && Number.isFinite(crop.x) ? crop.x : 0
+  const y = crop && Number.isFinite(crop.y) ? crop.y : 0
+  const rotation = normalizeRotation(page.getRotation()?.angle ?? 0)
+  return { x, y, width, height, rotation }
+}
+
+function round2(value: number): number {
+  return Number(value.toFixed(2))
+}
+
+/**
+ * Maps a normalized point `(u, v)` in visual page coordinates (already taking intrinsic `/Rotate`
+ * into account, with `(0, 0)` at top-left and `(1, 1)` at bottom-right) into PDF user space.
+ */
+function visualNormToPdfPoint(pt: NormalizedPoint, box: PageBox): [number, number] {
+  const u = clamp(pt.x, 0, 1)
+  const v = clamp(pt.y, 0, 1)
+  let px: number
+  let py: number
+  switch (box.rotation) {
+    case 90:
+      px = box.x + v * box.width
+      py = box.y + u * box.height
+      break
+    case 180:
+      px = box.x + (1 - u) * box.width
+      py = box.y + v * box.height
+      break
+    case 270:
+      px = box.x + (1 - v) * box.width
+      py = box.y + (1 - u) * box.height
+      break
+    default:
+      px = box.x + u * box.width
+      py = box.y + (1 - v) * box.height
+      break
+  }
+  return [round2(px), round2(py)]
+}
+
+function visualNormRectToPdfQuadAndBounds(
   rect: NormalizedRect,
-  pageWidth: number,
-  pageHeight: number
-): [number, number, number, number] {
-  const x = clamp01(rect.x)
-  const y = clamp01(rect.y)
+  box: PageBox
+): {
+  bounds: [number, number, number, number]
+  quad: [number, number, number, number, number, number, number, number]
+} {
+  const x = clamp(rect.x, 0, 1)
+  const y = clamp(rect.y, 0, 1)
   const w = Math.max(0.002, Math.min(1 - x, rect.w))
   const h = Math.max(0.002, Math.min(1 - y, rect.h))
-  const llx = x * pageWidth
-  const urx = (x + w) * pageWidth
-  const ury = pageHeight - y * pageHeight
-  const llY = pageHeight - (y + h) * pageHeight
-  return [
-    Number(llx.toFixed(2)),
-    Number(Math.min(llY, ury).toFixed(2)),
-    Number(urx.toFixed(2)),
-    Number(Math.max(llY, ury).toFixed(2))
-  ]
-}
 
-function normPointToPdfPoint(
-  pt: NormalizedPoint,
-  pageWidth: number,
-  pageHeight: number
-): [number, number] {
-  const px = clamp01(pt.x) * pageWidth
-  const py = pageHeight - clamp01(pt.y) * pageHeight
-  return [Number(px.toFixed(2)), Number(py.toFixed(2))]
+  const tl = visualNormToPdfPoint({ x, y }, box)
+  const tr = visualNormToPdfPoint({ x: x + w, y }, box)
+  const bl = visualNormToPdfPoint({ x, y: y + h }, box)
+  const br = visualNormToPdfPoint({ x: x + w, y: y + h }, box)
+
+  const xs = [tl[0], tr[0], bl[0], br[0]]
+  const ys = [tl[1], tr[1], bl[1], br[1]]
+  return {
+    bounds: [
+      round2(Math.min(...xs)),
+      round2(Math.min(...ys)),
+      round2(Math.max(...xs)),
+      round2(Math.max(...ys))
+    ],
+    // Standard Acrobat/Preview QuadPoints vertex order: top-left, top-right, bottom-left, bottom-right
+    quad: [tl[0], tl[1], tr[0], tr[1], bl[0], bl[1], br[0], br[1]]
+  }
 }
 
 function readPdfStringText(obj: unknown): string | null {
@@ -68,6 +116,61 @@ function readPdfStringText(obj: unknown): string | null {
   return null
 }
 
+function stripOrcaAnnotsInDoc(pdfDoc: PDFDocument): number {
+  const pages = pdfDoc.getPages()
+  const context = pdfDoc.context
+  const annotsKey = PDFName.of('Annots')
+  const nmKey = PDFName.of('NM')
+  let removedCount = 0
+
+  for (const page of pages) {
+    const rawAnnots = page.node.lookup(annotsKey)
+    if (rawAnnots instanceof PDFArray) {
+      for (let i = rawAnnots.size() - 1; i >= 0; i -= 1) {
+        const item = context.lookup(rawAnnots.get(i))
+        if (item instanceof PDFDict) {
+          const nmVal = readPdfStringText(context.lookup(item.get(nmKey)))
+          if (nmVal && nmVal.startsWith(ORCA_ANNOT_PREFIX)) {
+            rawAnnots.remove(i)
+            removedCount += 1
+          }
+        }
+      }
+    }
+  }
+  return removedCount
+}
+
+/**
+ * Strips Orca-managed `/Annots` (NM starting with `"orca:"`) from an in-memory PDF copy used for
+ * PDF.js canvas rendering, preventing double-rendering while keeping external annotations visible.
+ */
+export async function stripOrcaAnnotationsForDisplay(
+  sourceBytes: Uint8Array
+): Promise<{ bytes: Uint8Array; strippedCount: number }> {
+  // Fast path: Orca saves uncompressed `/NM (orca:...)`; skip pdf-lib parsing if absent.
+  if (!containsAsciiSequence(sourceBytes, ORCA_ANNOT_PREFIX)) {
+    return { bytes: sourceBytes, strippedCount: 0 }
+  }
+  try {
+    const pdfDoc = await PDFDocument.load(sourceBytes, {
+      ignoreEncryption: true,
+      updateMetadata: false
+    })
+    if (pdfDoc.isEncrypted) {
+      return { bytes: sourceBytes, strippedCount: 0 }
+    }
+    const strippedCount = stripOrcaAnnotsInDoc(pdfDoc)
+    if (strippedCount === 0) {
+      return { bytes: sourceBytes, strippedCount: 0 }
+    }
+    const bytes = await pdfDoc.save({ useObjectStreams: false })
+    return { bytes, strippedCount }
+  } catch {
+    return { bytes: sourceBytes, strippedCount: 0 }
+  }
+}
+
 export async function bakeAnnotationsIntoPdf(
   sourceBytes: Uint8Array | ArrayBuffer,
   annotations: readonly PdfAnnotation[]
@@ -78,29 +181,19 @@ export async function bakeAnnotationsIntoPdf(
     ignoreEncryption: true,
     updateMetadata: false
   })
+  if (pdfDoc.isEncrypted) {
+    throw new Error('该 PDF 文件受加密保护，暂不支持直接写回原生批注；你的批注已安全保存在插件本地存储中。')
+  }
+
   const pages = pdfDoc.getPages()
   const context = pdfDoc.context
   const annotsKey = PDFName.of('Annots')
-  const nmKey = PDFName.of('NM')
 
   // Step 1: Strip existing Orca-managed /Annots (identified by /NM starting with "orca:")
   // so re-baking never duplicates or leaves stale deleted annotations.
-  for (const page of pages) {
-    const rawAnnots = page.node.lookup(annotsKey)
-    if (rawAnnots instanceof PDFArray) {
-      for (let i = rawAnnots.size() - 1; i >= 0; i -= 1) {
-        const item = context.lookup(rawAnnots.get(i))
-        if (item instanceof PDFDict) {
-          const nmVal = readPdfStringText(context.lookup(item.get(nmKey)))
-          if (nmVal && nmVal.startsWith(ORCA_ANNOT_PREFIX)) {
-            rawAnnots.remove(i)
-          }
-        }
-      }
-    }
-  }
+  stripOrcaAnnotsInDoc(pdfDoc)
 
-  // Step 2: Group current annotations by 1-based page number and write standard PDF /Annots.
+  // Step 2: Write current annotations as standard PDF /Annots with full rotation & CropBox support.
   const nowPdfDate = PDFString.fromDate(new Date())
 
   for (const ann of annotations) {
@@ -109,7 +202,7 @@ export async function bakeAnnotationsIntoPdf(
       continue
     }
     const page = pages[pageIndex]
-    const { width: pageWidth, height: pageHeight } = page.getSize()
+    const box = getPageBox(page)
     const colorDef = ANNOTATION_COLORS[ann.color] ?? ANNOTATION_COLORS.yellow
     const [r, g, b] = colorDef.rgb
 
@@ -157,46 +250,40 @@ export async function bakeAnnotationsIntoPdf(
       const quadPoints: number[] = []
 
       for (const rect of ann.rects) {
-        const [llx, lly, urx, ury] = normRectToPdfRect(rect, pageWidth, pageHeight)
-        minX = Math.min(minX, llx)
-        minY = Math.min(minY, lly)
-        maxX = Math.max(maxX, urx)
-        maxY = Math.max(maxY, ury)
-        // Standard Acrobat/Preview QuadPoints vertex order: top-left, top-right, bottom-left, bottom-right
-        quadPoints.push(llx, ury, urx, ury, llx, lly, urx, lly)
+        const { bounds, quad } = visualNormRectToPdfQuadAndBounds(rect, box)
+        minX = Math.min(minX, bounds[0])
+        minY = Math.min(minY, bounds[1])
+        maxX = Math.max(maxX, bounds[2])
+        maxY = Math.max(maxY, bounds[3])
+        quadPoints.push(...quad)
       }
 
       annotDictObj = context.obj({
         ...commonEntries,
         Subtype: subtype,
-        Rect: [minX, minY, maxX, maxY],
+        Rect: [round2(minX), round2(minY), round2(maxX), round2(maxY)],
         QuadPoints: quadPoints,
         CA: PDFNumber.of(ann.kind === 'highlight' ? 0.42 : 0.9)
       })
     } else if (ann.kind === 'note') {
-      const [px, py] = normPointToPdfPoint(ann.point, pageWidth, pageHeight)
+      const [px, py] = visualNormToPdfPoint(ann.point, box)
       const iconSize = 20
-      const llx = Math.max(0, Math.min(pageWidth - iconSize, px - iconSize / 2))
-      const lly = Math.max(0, Math.min(pageHeight - iconSize, py - iconSize / 2))
+      const llx = clamp(px - iconSize / 2, box.x, box.x + Math.max(0, box.width - iconSize))
+      const lly = clamp(py - iconSize / 2, box.y, box.y + Math.max(0, box.height - iconSize))
       annotDictObj = context.obj({
         ...commonEntries,
         Subtype: 'Text',
         Name: 'Comment',
         Open: false,
         Contents: PDFHexString.fromText(ann.comment.trim() || '批注'),
-        Rect: [
-          Number(llx.toFixed(2)),
-          Number(lly.toFixed(2)),
-          Number((llx + iconSize).toFixed(2)),
-          Number((lly + iconSize).toFixed(2))
-        ]
+        Rect: [round2(llx), round2(lly), round2(llx + iconSize), round2(lly + iconSize)]
       })
     } else if (ann.kind === 'area') {
-      const [llx, lly, urx, ury] = normRectToPdfRect(ann.rect, pageWidth, pageHeight)
+      const { bounds } = visualNormRectToPdfQuadAndBounds(ann.rect, box)
       annotDictObj = context.obj({
         ...commonEntries,
         Subtype: 'Square',
-        Rect: [llx, lly, urx, ury],
+        Rect: bounds,
         IC: [r, g, b],
         CA: PDFNumber.of(0.28),
         BS: { Type: 'Border', W: 2 }
@@ -212,7 +299,7 @@ export async function bakeAnnotationsIntoPdf(
       const flatPoints: number[] = []
 
       for (const pt of ann.points) {
-        const [px, py] = normPointToPdfPoint(pt, pageWidth, pageHeight)
+        const [px, py] = visualNormToPdfPoint(pt, box)
         minX = Math.min(minX, px)
         minY = Math.min(minY, py)
         maxX = Math.max(maxX, px)
@@ -224,10 +311,10 @@ export async function bakeAnnotationsIntoPdf(
         ...commonEntries,
         Subtype: 'Ink',
         Rect: [
-          Number(Math.max(0, minX - pad).toFixed(2)),
-          Number(Math.max(0, minY - pad).toFixed(2)),
-          Number(Math.min(pageWidth, maxX + pad).toFixed(2)),
-          Number(Math.min(pageHeight, maxY + pad).toFixed(2))
+          round2(Math.max(box.x, minX - pad)),
+          round2(Math.max(box.y, minY - pad)),
+          round2(Math.min(box.x + box.width, maxX + pad)),
+          round2(Math.min(box.y + box.height, maxY + pad))
         ],
         InkList: [flatPoints],
         CA: PDFNumber.of(0.88),

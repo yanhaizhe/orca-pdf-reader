@@ -1,4 +1,14 @@
 // Minimal Node built-in declarations for the build-less plugin worker (no @types/node required).
+declare module 'node:fs' {
+  export interface ReadStream {
+    on(event: 'data', listener: (chunk: Uint8Array) => void): this
+    on(event: 'end', listener: () => void): this
+    on(event: 'error', listener: (err: Error) => void): this
+    destroy(): void
+  }
+  export function createReadStream(path: string): ReadStream
+}
+
 declare module 'node:fs/promises' {
   export interface Dirent {
     name: string
@@ -17,9 +27,9 @@ declare module 'node:fs/promises' {
     options: { withFileTypes: true }
   ): Promise<Dirent[]>
   export function readdir(path: string): Promise<string[]>
-  export function stat(path: string): Promise<Stats>
-  export function readFile(path: string): Promise<Uint8Array>
-  export function readFile(path: string, encoding: 'utf8'): Promise<string>
+  export function stat(path: string | URL): Promise<Stats>
+  export function readFile(path: string | URL): Promise<Uint8Array>
+  export function readFile(path: string | URL, encoding: 'utf8'): Promise<string>
 }
 
 declare module 'node:path' {

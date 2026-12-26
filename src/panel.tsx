@@ -52,9 +52,13 @@ const snapshotAtom = atom<LibrarySnapshot>({
 const loadingAtom = atom<boolean>(true)
 const activeTabAtom = atom('activeTab', 'progress', { persist: 'plugin' })
 const searchQueryAtom = atom('searchQuery', '')
-const bannerAtom = atom<{ tone: 'accent' | 'success' | 'warning' | 'danger'; message: string } | null>(
-  null
-)
+const confirmDeleteDocIdAtom = atom<string | null>(null)
+const renamingDocIdAtom = atom<string | null>(null)
+const renameDraftAtom = atom<string>('')
+const bannerAtom = atom<{
+  tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+  message: string
+} | null>(null)
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) {
@@ -66,8 +70,10 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-async function refreshSnapshot(rescan = false): Promise<void> {
-  set(loadingAtom, true)
+async function refreshSnapshot(rescan = false, silent = false): Promise<void> {
+  if (!silent) {
+    set(loadingAtom, true)
+  }
   try {
     const snap = await plugin.request('pdf.getSnapshot', { rescan })
     set(snapshotAtom, snap)
@@ -77,7 +83,9 @@ async function refreshSnapshot(rescan = false): Promise<void> {
       message: err instanceof Error ? err.message : '加载 PDF 书架数据失败'
     })
   } finally {
-    set(loadingAtom, false)
+    if (!silent) {
+      set(loadingAtom, false)
+    }
   }
 }
 
@@ -104,12 +112,40 @@ async function toggleCompleted(doc: DocSummary): Promise<void> {
       completed: !doc.completed
     })
   )
-  await refreshSnapshot(false)
+  await refreshSnapshot(false, true)
+}
+
+async function resetDocProgress(doc: DocSummary): Promise<void> {
+  await plugin.request(
+    'pdf.updateDocMeta',
+    cleanJson({
+      docId: doc.docId,
+      resetProgress: true
+    })
+  )
+  set(bannerAtom, { tone: 'accent', message: '已重置阅读进度至第 1 页（批注与书签已保留）' })
+  await refreshSnapshot(false, true)
+}
+
+async function saveRename(docId: string): Promise<void> {
+  const nextTitle = read(renameDraftAtom).trim()
+  await plugin.request(
+    'pdf.updateDocMeta',
+    cleanJson({
+      docId,
+      customTitle: nextTitle
+    })
+  )
+  set(renamingDocIdAtom, null)
+  set(renameDraftAtom, '')
+  await refreshSnapshot(false, true)
 }
 
 async function removeRecord(docId: string): Promise<void> {
+  set(confirmDeleteDocIdAtom, null)
   await plugin.request('pdf.removeDocRecord', { docId })
-  await refreshSnapshot(false)
+  set(bannerAtom, { tone: 'neutral', message: '已移除该文档的阅读进度与批注记录' })
+  await refreshSnapshot(false, true)
 }
 
 async function exportMarkdownNotes(docId?: string): Promise<void> {
@@ -134,16 +170,39 @@ async function exportMarkdownNotes(docId?: string): Promise<void> {
   }
 }
 
-export function setup(ctx: PanelContext): void {
+export function setup(ctx: PanelContext): () => void {
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null
+
+  const scheduleRefresh = (delayMs: number): void => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+    }
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      void refreshSnapshot(false, true)
+    }, delayMs)
+  }
+
   ctx.subscriptions.push(
-    plugin.on('pdf.libraryChanged', () => {
-      void refreshSnapshot(false)
+    plugin.on('pdf.libraryChanged', (payload) => {
+      if (payload?.kind === 'progress') {
+        scheduleRefresh(600)
+      } else {
+        scheduleRefresh(80)
+      }
     }),
     on('workspace.changed', () => {
       void refreshSnapshot(true)
     })
   )
   void refreshSnapshot(false)
+
+  return () => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = null
+    }
+  }
 }
 
 function renderContinueHero(doc: DocSummary) {
@@ -193,9 +252,17 @@ function renderContinueHero(doc: DocSummary) {
   )
 }
 
-function renderProgressDocCard(doc: DocSummary) {
+function renderProgressDocCard(
+  doc: DocSummary,
+  confirmDeleteDocId: string | null,
+  renamingDocId: string | null,
+  renameDraft: string
+) {
   const title = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
   const pct = computeProgressPercent(doc)
+  const isConfirmingDelete = confirmDeleteDocId === doc.docId
+  const isRenaming = renamingDocId === doc.docId
+
   return (
     <Box
       key={doc.docId}
@@ -214,6 +281,36 @@ function renderProgressDocCard(doc: DocSummary) {
           {doc.completed ? '已读完' : `${doc.currentPage}/${doc.totalPages} (${pct}%)`}
         </Badge>
       </Row>
+      {isRenaming ? (
+        <Row gap="xs" align="center">
+          <Input
+            label="自定义书名"
+            labelHidden
+            placeholder="留空则恢复默认文件名"
+            value={renameDraft}
+            onChange={(val) => set(renameDraftAtom, val)}
+            onSubmit={() => void saveRename(doc.docId)}
+          />
+          <Button
+            size="xs"
+            variant="solid"
+            tone="accent"
+            onPress={() => void saveRename(doc.docId)}
+          >
+            保存
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            onPress={() => {
+              set(renamingDocIdAtom, null)
+              set(renameDraftAtom, '')
+            }}
+          >
+            取消
+          </Button>
+        </Row>
+      ) : null}
       {doc.relativePath ? (
         <Text size="xs" muted truncate>
           {doc.relativePath}
@@ -224,6 +321,32 @@ function renderProgressDocCard(doc: DocSummary) {
         批注 {doc.annotationCount} · 书签 {doc.bookmarkCount} ·{' '}
         {formatReadingDuration(doc.totalReadingSeconds)} · <RelativeTime at={doc.lastReadAt} muted />
       </Text>
+      {isConfirmingDelete ? (
+        <Callout tone="danger" icon="warning">
+          <Stack gap="xs">
+            <Text size="xs">
+              确认删除此记录？将永久清空 {doc.annotationCount} 条批注与 {doc.bookmarkCount} 个书签（不影响原 PDF 文件）。
+            </Text>
+            <Row justify="end" gap="xs">
+              <Button
+                size="xs"
+                variant="ghost"
+                onPress={() => set(confirmDeleteDocIdAtom, null)}
+              >
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="solid"
+                tone="danger"
+                onPress={() => void removeRecord(doc.docId)}
+              >
+                确认删除
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
       <Row justify="between" align="center" wrap>
         <Row gap="xs">
           <Button
@@ -255,6 +378,26 @@ function renderProgressDocCard(doc: DocSummary) {
           <IconButton
             size="xs"
             variant="ghost"
+            icon="edit"
+            label={`重命名 ${title}`}
+            tooltip="自定义文档显示名称"
+            onPress={() => {
+              set(confirmDeleteDocIdAtom, null)
+              set(renamingDocIdAtom, isRenaming ? null : doc.docId)
+              set(renameDraftAtom, doc.customTitle ?? title)
+            }}
+          />
+          <IconButton
+            size="xs"
+            variant="ghost"
+            icon="refresh"
+            label={`重置 ${title} 进度`}
+            tooltip="重置阅读进度到第 1 页（保留批注）"
+            onPress={() => void resetDocProgress(doc)}
+          />
+          <IconButton
+            size="xs"
+            variant="ghost"
             icon="download"
             label={`导出 ${title} 笔记`}
             tooltip="导出 Markdown 阅读笔记"
@@ -267,7 +410,10 @@ function renderProgressDocCard(doc: DocSummary) {
             icon="delete"
             label={`删除 ${title} 记录`}
             tooltip="移除此文档的进度与批注记录"
-            onPress={() => void removeRecord(doc.docId)}
+            onPress={() => {
+              set(renamingDocIdAtom, null)
+              set(confirmDeleteDocIdAtom, isConfirmingDelete ? null : doc.docId)
+            }}
           />
         </Row>
       </Row>
@@ -398,6 +544,9 @@ export default function PdfLibraryPanel() {
   const tab = read(activeTabAtom)
   const query = read(searchQueryAtom).trim().toLowerCase()
   const banner = read(bannerAtom)
+  const confirmDeleteDocId = read(confirmDeleteDocIdAtom)
+  const renamingDocId = read(renamingDocIdAtom)
+  const renameDraft = read(renameDraftAtom)
 
   const allDocs = Object.values(snap.index.docs).sort((a, b) => b.lastReadAt - a.lastReadAt)
   const heroDoc =
@@ -503,7 +652,9 @@ export default function PdfLibraryPanel() {
                 description="在 Orca 文件树中点击任意 .pdf 文件，即可开启自动进度追踪与多色高亮批注。"
               />
             ) : (
-              filteredDocs.map((doc) => renderProgressDocCard(doc))
+              filteredDocs.map((doc) =>
+                renderProgressDocCard(doc, confirmDeleteDocId, renamingDocId, renameDraft)
+              )
             )}
           </Stack>
         </Tab>
@@ -554,7 +705,7 @@ export default function PdfLibraryPanel() {
 
       <Separator />
       <Text size="xs" muted>
-        提示：阅读进度与批注默认实时无感保存；如需写回原 PDF，可在阅读器右上角点击「保存 / 导出」。
+        提示：阅读进度与批注默认实时无感保存；如需写回原 PDF，可在阅读器右上角点击「导出 / 写回」。
       </Text>
     </Stack>
   )

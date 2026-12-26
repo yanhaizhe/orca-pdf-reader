@@ -201,6 +201,25 @@ textarea {
   cursor: pointer;
 }
 
+.ink-width-select[hidden] {
+  display: none;
+}
+
+@media (max-width: 820px) {
+  .toolbar {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  .tb-btn {
+    height: 26px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+  .save-status-pill {
+    padding: 0 7px;
+  }
+}
+
 /* Color swatches */
 .color-swatches {
   display: inline-flex;
@@ -615,6 +634,33 @@ textarea {
   z-index: 3;
 }
 
+/* Native PDF clickable links (internal destinations & external URLs) */
+.link-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.pdf-link-hotspot {
+  position: absolute;
+  pointer-events: auto;
+  cursor: pointer;
+  border-radius: 2px;
+  transition: background 120ms ease;
+}
+
+.pdf-link-hotspot:hover {
+  background: rgba(59, 130, 246, 0.16);
+  outline: 1px solid rgba(59, 130, 246, 0.45);
+}
+
+.reader-shell[data-tool="note"] .link-layer,
+.reader-shell[data-tool="area"] .link-layer,
+.reader-shell[data-tool="ink"] .link-layer {
+  display: none;
+}
+
 .search-hit-box {
   position: absolute;
   background: rgba(249, 115, 22, 0.35);
@@ -776,6 +822,7 @@ textarea {
   stroke-linejoin: round;
   pointer-events: stroke;
   cursor: pointer;
+  vector-effect: non-scaling-stroke;
 }
 
 .draft-area-box {
@@ -903,5 +950,16 @@ textarea {
 }
 
 .center-state[hidden] {
+  display: none;
+}
+
+.password-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.password-form[hidden] {
   display: none;
 }

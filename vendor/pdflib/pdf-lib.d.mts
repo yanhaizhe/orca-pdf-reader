@@ -58,10 +58,15 @@ export class PDFPage {
   readonly node: PDFDict
   getSize(): { width: number; height: number }
   getRotation(): { angle: number }
+  setRotation(rotation: { type: unknown; angle: number }): void
+  getCropBox(): { x: number; y: number; width: number; height: number }
+  getMediaBox(): { x: number; y: number; width: number; height: number }
+  setCropBox(x: number, y: number, width: number, height: number): void
 }
 
 export class PDFDocument {
   readonly context: PDFContext
+  readonly isEncrypted: boolean
   static load(
     pdf: Uint8Array | ArrayBuffer | string,
     options?: { ignoreEncryption?: boolean; updateMetadata?: boolean }
@@ -75,3 +80,4 @@ export class PDFDocument {
 }
 
 export function rgb(red: number, green: number, blue: number): unknown
+export function degrees(degreeAngle: number): { type: unknown; angle: number }

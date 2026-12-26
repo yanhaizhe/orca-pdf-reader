@@ -118,6 +118,7 @@ declare module 'orca' {
     'pdf.libraryChanged': {
       lastActiveDocId: string | null
       updatedDocId?: string
+      kind?: 'progress' | 'annotations' | 'meta' | 'workspace'
     }
     /** Broadcast to open PDF editor frames to navigate immediately to a specific page / annotation. */
     'pdf.navigate': {

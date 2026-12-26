@@ -57,6 +57,17 @@
           <button id="tool-ink" class="tb-btn" type="button" data-tool="ink" title="自由手绘画笔 (P)">
             ✏️ 画笔
           </button>
+          <select
+            id="select-ink-width"
+            class="zoom-select ink-width-select"
+            aria-label="画笔粗细"
+            title="画笔粗细"
+            hidden
+          >
+            <option value="1.5">细</option>
+            <option value="2.5" selected>中</option>
+            <option value="4">粗</option>
+          </select>
           <div id="toolbar-colors" class="color-swatches" aria-label="批注颜色"></div>
           <button id="btn-undo" class="tb-btn" type="button" title="撤销批注 (Cmd/Ctrl+Z)" disabled>↶</button>
           <button id="btn-redo" class="tb-btn" type="button" title="重做批注 (Cmd/Ctrl+Shift+Z)" disabled>↷</button>
@@ -173,6 +184,19 @@
 
         <div id="center-state" class="center-state">
           <div id="center-state-text">正在加载 PDF 文档…</div>
+          <form id="password-form" class="password-form" hidden>
+            <input
+              id="input-pdf-password"
+              class="search-input"
+              type="password"
+              placeholder="输入 PDF 打开密码..."
+              autocomplete="off"
+              aria-label="PDF 密码"
+            />
+            <button id="btn-unlock-pdf" class="tb-btn primary-action" type="submit">
+              解锁打开
+            </button>
+          </form>
         </div>
       </div>
 

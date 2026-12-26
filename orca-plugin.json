@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "pdf-reader",
   "name": "PDF Reader & Annotator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "在 Orca 中无缝阅读与批注 PDF：支持高亮、下划线、删除线、便签、区域框选与手绘画笔，自动持久化精确阅读进度，并提供工作区 PDF 书架与笔记汇总面板。",
   "author": {
     "name": "yanhaizhe",

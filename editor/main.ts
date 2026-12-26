@@ -5,6 +5,7 @@
 import {
   getDocument,
   GlobalWorkerOptions,
+  PasswordResponses,
   setLayerDimensions,
   TextLayer,
   VerbosityLevel,
@@ -17,7 +18,9 @@ import {
   ANNOTATION_COLORS,
   annotationKindLabel,
   computeProgressPercent,
+  docStorageKey,
   exportAnnotationsToMarkdown,
+  parseDocAnnotations,
   type AnnotationColor,
   type AreaAnnotation,
   type DocSummary,
@@ -32,11 +35,25 @@ import {
   type TextMarkupAnnotation,
   type ZoomMode
 } from '../src/types'
-import { bakeAnnotationsIntoPdf } from './pdf-bake'
+import {
+  clamp,
+  computeWheelZoomScale,
+  mergeClientRectsByLine,
+  transformRect,
+  unrotatedToVisualPoint,
+  visualToUnrotatedPoint
+} from './coords'
+import { bakeAnnotationsIntoPdf, stripOrcaAnnotationsForDisplay } from './pdf-bake'
 import {
   TextEncodedCMapReaderFactory,
   TextEncodedStandardFontDataFactory
 } from './pdf-assets'
+import {
+  buildPageTextIndex,
+  searchPageTextIndex,
+  type PageTextIndex,
+  type SearchMatch
+} from './search'
 import {
   connectPdfBytesDocument,
   persistDocAnnotations,
@@ -46,6 +63,7 @@ import {
   sha256HexFromBytes,
   type BytesEditorController
 } from './sync'
+import { parseImportedAnnotationsJson } from './validate'
 
 GlobalWorkerOptions.workerSrc = new URL('../vendor/pdfjs/pdf.worker.mjs', import.meta.url).href
 const CMAP_URL = new URL('../vendor/pdfjs/cmaps/', import.meta.url).href
@@ -56,6 +74,7 @@ interface PageSlotState {
   baseWidth: number
   baseHeight: number
   slotEl: HTMLDivElement
+  linkLayerEl: HTMLDivElement
   annotLayerEl: HTMLDivElement
   searchLayerEl: HTMLDivElement
   canvasEl: HTMLCanvasElement | null
@@ -69,11 +88,6 @@ interface ResolvedOutlineItem {
   title: string
   page: number | null
   depth: number
-}
-
-interface SearchMatch {
-  page: number
-  rects: NormalizedRect[]
 }
 
 interface PendingSelectionDraft {
@@ -100,6 +114,7 @@ const labelTotalPages = $<HTMLSpanElement>('label-total-pages')
 const btnBookmark = $<HTMLButtonElement>('btn-bookmark')
 const badgeProgress = $<HTMLSpanElement>('badge-progress')
 
+const selectInkWidth = $<HTMLSelectElement>('select-ink-width')
 const toolbarColorsEl = $<HTMLDivElement>('toolbar-colors')
 const btnUndo = $<HTMLButtonElement>('btn-undo')
 const btnRedo = $<HTMLButtonElement>('btn-redo')
@@ -142,6 +157,8 @@ const viewportScrollEl = $<HTMLElement>('viewport-scroll')
 const pagesStageEl = $<HTMLDivElement>('pages-stage')
 const centerStateEl = $<HTMLDivElement>('center-state')
 const centerStateTextEl = $<HTMLDivElement>('center-state-text')
+const passwordFormEl = $<HTMLFormElement>('password-form')
+const inputPdfPassword = $<HTMLInputElement>('input-pdf-password')
 
 const selectionPopoverEl = $<HTMLDivElement>('selection-popover')
 const popoverColorsEl = $<HTMLDivElement>('popover-colors')
@@ -183,12 +200,16 @@ const visiblePages = new Set<number>()
 
 let activeTool: ReaderTool = 'select'
 let activeColor: AnnotationColor = 'yellow'
+let activeInkWidth = 2.5
 let zoomMode: ZoomMode = 'fit-width'
 let zoomScale = 1
 let activeScale = 1
 let extraRotation: 0 | 90 | 180 | 270 = 0
 let readingThemeSetting: ReadingTheme = 'original'
 let autoRestoreEnabled = true
+let hasPendingPdfDiskSave = false
+let isExternalReloadPending = false
+let lastLocalStorageWriteAt = 0
 
 let currentPage = 1
 let currentScrollRatio = 0
@@ -199,14 +220,18 @@ let outlineItems: ResolvedOutlineItem[] = []
 let pendingSelection: PendingSelectionDraft | null = null
 let editingAnnotationId: string | null = null
 let editingModalColor: AnnotationColor = 'yellow'
+let editingOriginalComment = ''
+let editingOriginalColor: AnnotationColor = 'yellow'
 let isNewlyCreatedModalAnnotation = false
 
 let searchMatches: SearchMatch[] = []
 let activeSearchIndex = -1
 let searchSequence = 0
+const pageTextIndexCache = new Map<number, PageTextIndex>()
 
 let suppressScrollTrackingUntil = 0
 let progressSaveTimer: ReturnType<typeof setTimeout> | null = null
+let zoomRenderTimer: ReturnType<typeof setTimeout> | null = null
 let lastInteractionAt = Date.now()
 let accumulatedActiveSeconds = 0
 let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -214,61 +239,6 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null
 function makeId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 9)
   return `${prefix}_${Date.now().toString(36)}_${rand}`
-}
-
-function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val))
-}
-
-/** Transforms visual normalized point (at extraRotation) -> unrotated [0,1] page coordinates. */
-function visualToUnrotatedPoint(pt: NormalizedPoint, rot: 0 | 90 | 180 | 270): NormalizedPoint {
-  const x = clamp(pt.x, 0, 1)
-  const y = clamp(pt.y, 0, 1)
-  switch (rot) {
-    case 90:
-      return { x: y, y: 1 - x }
-    case 180:
-      return { x: 1 - x, y: 1 - y }
-    case 270:
-      return { x: 1 - y, y: x }
-    default:
-      return { x, y }
-  }
-}
-
-/** Transforms unrotated [0,1] page point -> visual normalized point (at extraRotation). */
-function unrotatedToVisualPoint(pt: NormalizedPoint, rot: 0 | 90 | 180 | 270): NormalizedPoint {
-  const x = clamp(pt.x, 0, 1)
-  const y = clamp(pt.y, 0, 1)
-  switch (rot) {
-    case 90:
-      return { x: 1 - y, y: x }
-    case 180:
-      return { x: 1 - x, y: 1 - y }
-    case 270:
-      return { x: y, y: 1 - x }
-    default:
-      return { x, y }
-  }
-}
-
-function transformRect(
-  rect: NormalizedRect,
-  mapFn: (pt: NormalizedPoint, rot: 0 | 90 | 180 | 270) => NormalizedPoint,
-  rot: 0 | 90 | 180 | 270
-): NormalizedRect {
-  const p1 = mapFn({ x: rect.x, y: rect.y }, rot)
-  const p2 = mapFn({ x: rect.x + rect.w, y: rect.y + rect.h }, rot)
-  const minX = Math.min(p1.x, p2.x)
-  const minY = Math.min(p1.y, p2.y)
-  const maxX = Math.max(p1.x, p2.x)
-  const maxY = Math.max(p1.y, p2.y)
-  return {
-    x: Number(minX.toFixed(5)),
-    y: Number(minY.toFixed(5)),
-    w: Number(Math.max(0.002, maxX - minX).toFixed(5)),
-    h: Number(Math.max(0.002, maxY - minY).toFixed(5))
-  }
 }
 
 function copyTextWithGesture(text: string): boolean {
@@ -396,11 +366,19 @@ function refreshToolbarColorSwatches(): void {
 function setActiveTool(tool: ReaderTool): void {
   activeTool = tool
   shellEl.dataset.tool = tool
+  selectInkWidth.hidden = tool !== 'ink'
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
     btn.classList.toggle('active', btn.dataset.tool === tool)
   }
   hideSelectionPopover()
 }
+
+selectInkWidth.addEventListener('change', () => {
+  const parsed = Number(selectInkWidth.value)
+  if (Number.isFinite(parsed) && parsed > 0) {
+    activeInkWidth = clamp(parsed, 1, 8)
+  }
+})
 
 function cloneAnnotations(list: readonly PdfAnnotation[]): PdfAnnotation[] {
   return JSON.parse(JSON.stringify(list)) as PdfAnnotation[]
@@ -442,6 +420,7 @@ async function commitAnnotationsChange(affectedPages?: Iterable<number>): Promis
   }
   docSummary.annotationCount = annotations.length
   setSaveIndicator('saving')
+  lastLocalStorageWriteAt = Date.now()
   try {
     const res = await persistDocAnnotations(docSummary.docId, annotations, undefined)
     if (res?.summary) {
@@ -666,7 +645,7 @@ function renderAnnotationsOnSlot(slot: PageSlotState): void {
       path.setAttribute('class', 'ink-path')
       path.dataset.annotId = ann.id
       path.setAttribute('stroke', colorDef.borderRgba)
-      path.setAttribute('stroke-width', String(Math.max(2, ann.strokeWidth * 2)))
+      path.setAttribute('stroke-width', String(Math.max(1.5, ann.strokeWidth * activeScale)))
       path.addEventListener('click', (e) => {
         e.stopPropagation()
         openAnnotationModal(ann.id, false)
@@ -718,6 +697,7 @@ function releaseSlotCanvas(slot: PageSlotState): void {
     slot.textLayerEl.remove()
     slot.textLayerEl = null
   }
+  slot.linkLayerEl.replaceChildren()
   slot.renderedKey = null
 }
 
@@ -730,6 +710,101 @@ function evictDistantPageCanvases(): void {
     if (!visiblePages.has(slot.pageNumber) && Math.abs(slot.pageNumber - currentPage) > 8) {
       releaseSlotCanvas(slot)
     }
+  }
+}
+
+async function resolvePdfDestinationPage(
+  doc: PDFDocumentProxy,
+  dest: string | unknown[] | null | undefined
+): Promise<number | null> {
+  if (!dest) {
+    return null
+  }
+  try {
+    const explicit = typeof dest === 'string' ? await doc.getDestination(dest) : dest
+    if (!Array.isArray(explicit) || explicit.length === 0) {
+      return null
+    }
+    const ref = explicit[0]
+    if (typeof ref === 'number') {
+      return ref + 1
+    }
+    const pageIdx = await doc.getPageIndex(ref)
+    return pageIdx + 1
+  } catch {
+    return null
+  }
+}
+
+async function renderLinksOnSlot(
+  doc: PDFDocumentProxy,
+  page: import('../vendor/pdfjs/pdf.mjs').PDFPageProxy,
+  viewport: import('../vendor/pdfjs/pdf.mjs').PageViewport,
+  slot: PageSlotState
+): Promise<void> {
+  slot.linkLayerEl.replaceChildren()
+  try {
+    const rawAnnots = await page.getAnnotations({ intent: 'display' })
+    if (pdfDoc !== doc || !Array.isArray(rawAnnots) || rawAnnots.length === 0) {
+      return
+    }
+    const vpW = Math.max(1, viewport.width)
+    const vpH = Math.max(1, viewport.height)
+    for (const item of rawAnnots) {
+      if (item.subtype !== 'Link' || !Array.isArray(item.rect) || item.rect.length < 4) {
+        continue
+      }
+      const externalUrl = item.url || item.unsafeUrl
+      const hasSafeExternal =
+        typeof externalUrl === 'string' && /^(https?:|mailto:)/i.test(externalUrl)
+      if (!item.dest && !hasSafeExternal) {
+        continue
+      }
+      const [x1, y1, x2, y2] = item.rect
+      const [vx1, vy1] = viewport.convertToViewportPoint(x1, y1)
+      const [vx2, vy2] = viewport.convertToViewportPoint(x2, y2)
+      const left = clamp(Math.min(vx1, vx2) / vpW, 0, 1)
+      const top = clamp(Math.min(vy1, vy2) / vpH, 0, 1)
+      const width = clamp(Math.abs(vx2 - vx1) / vpW, 0.005, 1 - left)
+      const height = clamp(Math.abs(vy2 - vy1) / vpH, 0.005, 1 - top)
+
+      const linkEl = document.createElement('a')
+      linkEl.className = 'pdf-link-hotspot'
+      linkEl.style.left = `${left * 100}%`
+      linkEl.style.top = `${top * 100}%`
+      linkEl.style.width = `${width * 100}%`
+      linkEl.style.height = `${height * 100}%`
+
+      if (hasSafeExternal && externalUrl) {
+        linkEl.href = externalUrl
+        linkEl.title = `打开链接：${externalUrl}`
+        linkEl.addEventListener('click', (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          if (orca.shell && typeof orca.shell.openExternal === 'function') {
+            void orca.shell.openExternal(externalUrl)
+          } else {
+            showToast(`外部链接：${externalUrl}`)
+          }
+        })
+      } else if (item.dest) {
+        linkEl.href = '#'
+        linkEl.title = '跳转到文档内目标位置'
+        const dest = item.dest
+        linkEl.addEventListener('click', (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          void resolvePdfDestinationPage(doc, dest).then((targetPage) => {
+            if (targetPage !== null) {
+              scrollToPagePosition(targetPage, 0, true)
+            }
+          })
+        })
+      }
+      slot.linkLayerEl.appendChild(linkEl)
+    }
+  } catch {
+    // Link layer errors should never break page viewing.
   }
 }
 
@@ -833,6 +908,7 @@ async function renderPageSlot(slot: PageSlotState): Promise<void> {
   }
 
   slot.renderedKey = targetKey
+  void renderLinksOnSlot(docAtStart, page, viewport, slot)
   renderSearchHitsOnSlot(slot)
   renderAnnotationsOnSlot(slot)
   evictDistantPageCanvases()
@@ -910,7 +986,7 @@ function attachSlotInteractiveToolHandlers(slot: PageSlotState): void {
       draftInkPath = document.createElementNS('http://www.w3.org/2000/svg', 'path')
       draftInkPath.setAttribute('class', 'ink-path')
       draftInkPath.setAttribute('stroke', ANNOTATION_COLORS[activeColor].borderRgba)
-      draftInkPath.setAttribute('stroke-width', '4')
+      draftInkPath.setAttribute('stroke-width', String(Math.max(1.5, activeInkWidth * activeScale)))
       draftInkPath.setAttribute('d', `M${(pt.x * 1000).toFixed(1)} ${(pt.y * 1000).toFixed(1)}`)
       draftInkSvg.appendChild(draftInkPath)
       slot.annotLayerEl.appendChild(draftInkSvg)
@@ -1006,7 +1082,7 @@ function attachSlotInteractiveToolHandlers(slot: PageSlotState): void {
         kind: 'ink',
         page: slot.pageNumber,
         color: activeColor,
-        strokeWidth: 2,
+        strokeWidth: activeInkWidth,
         points: unrotPoints,
         comment: '',
         createdAt: now,
@@ -1022,7 +1098,7 @@ function attachSlotInteractiveToolHandlers(slot: PageSlotState): void {
   slot.annotLayerEl.addEventListener('pointercancel', finishPointer)
 }
 
-function rebuildPageLayout(preserveFocalPosition = true): void {
+function rebuildPageLayout(preserveFocalPosition = true, deferRenderMs = 0): void {
   if (!pdfDoc || pageSlots.length === 0) {
     return
   }
@@ -1045,11 +1121,26 @@ function rebuildPageLayout(preserveFocalPosition = true): void {
     scrollToPagePosition(anchorPage, anchorRatio, false)
   }
 
-  for (const pageNum of visiblePages) {
-    const slot = pageSlots[pageNum - 1]
-    if (slot) {
-      void renderPageSlot(slot)
+  const triggerRenders = (): void => {
+    for (const pageNum of visiblePages) {
+      const slot = pageSlots[pageNum - 1]
+      if (slot) {
+        void renderPageSlot(slot)
+      }
     }
+  }
+
+  if (zoomRenderTimer) {
+    clearTimeout(zoomRenderTimer)
+    zoomRenderTimer = null
+  }
+  if (deferRenderMs > 0) {
+    zoomRenderTimer = setTimeout(() => {
+      zoomRenderTimer = null
+      triggerRenders()
+    }, deferRenderMs)
+  } else {
+    triggerRenders()
   }
 }
 
@@ -1158,22 +1249,6 @@ function scheduleProgressSave(immediate = false): void {
   if (!docSummary) {
     return
   }
-  const docWithViewState = orca.document as unknown as {
-    setViewState?: (view: unknown) => void
-  }
-  if (docWithViewState && typeof docWithViewState.setViewState === 'function') {
-    try {
-      docWithViewState.setViewState({
-        page: currentPage,
-        scrollRatio: currentScrollRatio,
-        zoomMode,
-        zoomScale,
-        rotation: extraRotation
-      })
-    } catch {
-      // Ignore view-state cap errors.
-    }
-  }
 
   if (progressSaveTimer) {
     clearTimeout(progressSaveTimer)
@@ -1210,12 +1285,12 @@ function scheduleProgressSave(immediate = false): void {
     progressSaveTimer = setTimeout(() => {
       progressSaveTimer = null
       void flushNow()
-    }, 320)
+    }, 1000)
   }
 }
 
 setInterval(() => {
-  if (pdfDoc && docSummary && Date.now() - lastInteractionAt < 45_000) {
+  if (pdfDoc && docSummary && document.visibilityState === 'visible' && Date.now() - lastInteractionAt < 45_000) {
     accumulatedActiveSeconds += 5
     if (accumulatedActiveSeconds >= 20) {
       scheduleProgressSave(true)
@@ -1223,65 +1298,15 @@ setInterval(() => {
   }
 }, 5_000)
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    scheduleProgressSave(true)
+  }
+})
+
 window.addEventListener('pagehide', () => {
   scheduleProgressSave(true)
 })
-
-function mergeClientRectsByLine(
-  clientRects: DOMRectList,
-  slotBounds: DOMRect
-): NormalizedRect[] {
-  const raw: { left: number; top: number; right: number; bottom: number }[] = []
-  for (let i = 0; i < clientRects.length; i += 1) {
-    const r = clientRects[i]
-    if (r.width < 1.5 || r.height < 1.5) {
-      continue
-    }
-    const left = clamp(r.left - slotBounds.left, 0, slotBounds.width)
-    const top = clamp(r.top - slotBounds.top, 0, slotBounds.height)
-    const right = clamp(r.right - slotBounds.left, 0, slotBounds.width)
-    const bottom = clamp(r.bottom - slotBounds.top, 0, slotBounds.height)
-    if (right - left >= 1.5 && bottom - top >= 1.5) {
-      raw.push({ left, top, right, bottom })
-    }
-  }
-  if (raw.length === 0) {
-    return []
-  }
-
-  raw.sort((a, b) => (Math.abs(a.top - b.top) > 4 ? a.top - b.top : a.left - b.left))
-  const merged: typeof raw = [raw[0]]
-  for (let i = 1; i < raw.length; i += 1) {
-    const prev = merged[merged.length - 1]
-    const curr = raw[i]
-    const prevH = prev.bottom - prev.top
-    const sameLine = Math.abs(curr.top - prev.top) <= Math.max(4, prevH * 0.48)
-    const horizontallyClose = curr.left <= prev.right + Math.max(8, prevH * 0.6)
-    if (sameLine && horizontallyClose) {
-      prev.left = Math.min(prev.left, curr.left)
-      prev.top = Math.min(prev.top, curr.top)
-      prev.right = Math.max(prev.right, curr.right)
-      prev.bottom = Math.max(prev.bottom, curr.bottom)
-    } else {
-      merged.push(curr)
-    }
-  }
-
-  const w = Math.max(1, slotBounds.width)
-  const h = Math.max(1, slotBounds.height)
-  return merged.map((m) =>
-    transformRect(
-      {
-        x: m.left / w,
-        y: m.top / h,
-        w: (m.right - m.left) / w,
-        h: (m.bottom - m.top) / h
-      },
-      visualToUnrotatedPoint,
-      extraRotation
-    )
-  )
-}
 
 function hideSelectionPopover(): void {
   selectionPopoverEl.hidden = true
@@ -1343,7 +1368,7 @@ document.addEventListener('mouseup', (e) => {
     }
     const pageNumber = Number(slotEl.dataset.page)
     const slotBounds = slotEl.getBoundingClientRect()
-    const rects = mergeClientRectsByLine(range.getClientRects(), slotBounds)
+    const rects = mergeClientRectsByLine(range.getClientRects(), slotBounds, extraRotation)
     if (rects.length === 0) {
       hideSelectionPopover()
       return
@@ -1428,6 +1453,8 @@ function openAnnotationModal(annotId: string, newlyCreated: boolean): void {
   }
   editingAnnotationId = annotId
   editingModalColor = ann.color
+  editingOriginalColor = ann.color
+  editingOriginalComment = ann.comment.trim()
   isNewlyCreatedModalAnnotation = newlyCreated
 
   noteModalHeading.textContent = `${annotationKindLabel(ann.kind)} · 第 ${ann.page} 页`
@@ -1460,12 +1487,28 @@ function closeAnnotationModal(): void {
   isNewlyCreatedModalAnnotation = false
 }
 
+async function discardNewlyCreatedBlankNote(annotId: string): Promise<void> {
+  const idx = annotations.findIndex((a) => a.id === annotId)
+  if (idx === -1) {
+    return
+  }
+  const page = annotations[idx].page
+  annotations.splice(idx, 1)
+  // Pop the snapshot pushed when the pin was dropped so redoStack stays clean.
+  if (undoStack.length > 0) {
+    undoStack.pop()
+    updateUndoRedoButtons()
+  }
+  await commitAnnotationsChange([page])
+}
+
 btnModalCancel.addEventListener('click', () => {
   if (isNewlyCreatedModalAnnotation && editingAnnotationId) {
-    const ann = annotations.find((a) => a.id === editingAnnotationId)
+    const id = editingAnnotationId
+    const ann = annotations.find((a) => a.id === id)
     if (ann && ann.kind === 'note' && !ann.comment.trim() && !noteModalTextarea.value.trim()) {
       closeAnnotationModal()
-      void performUndo()
+      void discardNewlyCreatedBlankNote(id)
       return
     }
   }
@@ -1481,12 +1524,19 @@ async function saveAndCloseAnnotationModal(): Promise<void> {
     closeAnnotationModal()
     return
   }
+  const nextComment = noteModalTextarea.value.trim()
+  const nextColor = editingModalColor
+  const changed = nextComment !== editingOriginalComment || nextColor !== editingOriginalColor
+  if (!isNewlyCreatedModalAnnotation && !changed) {
+    closeAnnotationModal()
+    return
+  }
   if (!isNewlyCreatedModalAnnotation) {
     pushUndoSnapshot()
   }
   const target = annotations[idx]
-  target.comment = noteModalTextarea.value.trim()
-  target.color = editingModalColor
+  target.comment = nextComment
+  target.color = nextColor
   target.updatedAt = Date.now()
   const page = target.page
   closeAnnotationModal()
@@ -1532,12 +1582,13 @@ noteModalBackdrop.addEventListener('click', (e) => {
   if (e.target !== noteModalBackdrop) {
     return
   }
-  // Clicking outside onto the PDF saves any typed note/color change (only removes a blank newly dropped pin).
+  // Clicking outside onto the PDF saves only when edited, or discards a newly dropped empty pin.
   if (isNewlyCreatedModalAnnotation && editingAnnotationId) {
-    const ann = annotations.find((a) => a.id === editingAnnotationId)
+    const id = editingAnnotationId
+    const ann = annotations.find((a) => a.id === id)
     if (ann && ann.kind === 'note' && !ann.comment.trim() && !noteModalTextarea.value.trim()) {
       closeAnnotationModal()
-      void performUndo()
+      void discardNewlyCreatedBlankNote(id)
       return
     }
   }
@@ -1572,6 +1623,7 @@ async function toggleCurrentPageBookmark(customLabel?: string): Promise<void> {
     renderDrawerContent()
   }
   setSaveIndicator('saving')
+  lastLocalStorageWriteAt = Date.now()
   try {
     const res = await persistDocAnnotations(docSummary.docId, undefined, bookmarks)
     if (res?.summary) {
@@ -1591,29 +1643,9 @@ async function loadPdfOutline(doc: PDFDocumentProxy): Promise<ResolvedOutlineIte
   }
   const items: ResolvedOutlineItem[] = []
 
-  async function resolveDestPage(dest: string | unknown[] | null): Promise<number | null> {
-    if (!dest) {
-      return null
-    }
-    try {
-      const explicit = typeof dest === 'string' ? await doc.getDestination(dest) : dest
-      if (!Array.isArray(explicit) || explicit.length === 0) {
-        return null
-      }
-      const ref = explicit[0]
-      if (typeof ref === 'number') {
-        return ref + 1
-      }
-      const pageIdx = await doc.getPageIndex(ref)
-      return pageIdx + 1
-    } catch {
-      return null
-    }
-  }
-
   async function walk(nodes: OutlineNode[], depth: number): Promise<void> {
     for (const node of nodes) {
-      const page = await resolveDestPage(node.dest)
+      const page = await resolvePdfDestinationPage(doc, node.dest)
       items.push({
         title: node.title?.trim() || '未命名章节',
         page,
@@ -1806,7 +1838,7 @@ function renderDrawerContent(): void {
 
 async function runFullTextSearch(rawQuery: string): Promise<void> {
   const seq = ++searchSequence
-  const query = rawQuery.trim().toLowerCase()
+  const query = rawQuery.trim()
   searchMatches = []
   activeSearchIndex = -1
   for (const slot of pageSlots) {
@@ -1825,44 +1857,20 @@ async function runFullTextSearch(rawQuery: string): Promise<void> {
     if (seq !== searchSequence || pdfDoc !== doc) {
       return
     }
-    const page = await doc.getPage(p)
-    const unrotViewport = page.getViewport({ scale: 1, rotation: page.rotate || 0 })
-    const textContent = await page.getTextContent()
-    for (const item of textContent.items) {
-      if (!('str' in item) || !item.str) {
-        continue
+    let pageIndex = pageTextIndexCache.get(p)
+    if (!pageIndex) {
+      const page = await doc.getPage(p)
+      const unrotViewport = page.getViewport({ scale: 1, rotation: page.rotate || 0 })
+      const textContent = await page.getTextContent()
+      if (seq !== searchSequence || pdfDoc !== doc) {
+        return
       }
-      const lower = item.str.toLowerCase()
-      let idx = lower.indexOf(query)
-      if (idx === -1) {
-        continue
-      }
-      const tx = item.transform[4]
-      const ty = item.transform[5]
-      const fontH = Math.max(
-        8,
-        item.height || Math.hypot(item.transform[2], item.transform[3]) || 12
-      )
-      const itemW = Math.max(4, item.width || fontH * item.str.length * 0.5)
-      const [vx1, vy1] = unrotViewport.convertToViewportPoint(tx, ty)
-      const [vx2, vy2] = unrotViewport.convertToViewportPoint(tx + itemW, ty + fontH)
-      const boxLeft = Math.min(vx1, vx2)
-      const boxTop = Math.min(vy1, vy2)
-      const boxW = Math.max(4, Math.abs(vx2 - vx1))
-      const boxH = Math.max(6, Math.abs(vy2 - vy1))
-
-      while (idx !== -1) {
-        const startFrac = idx / Math.max(1, item.str.length)
-        const lenFrac = Math.min(1 - startFrac, query.length / Math.max(1, item.str.length))
-        const rect: NormalizedRect = {
-          x: clamp((boxLeft + boxW * startFrac) / unrotViewport.width, 0, 1),
-          y: clamp(boxTop / unrotViewport.height, 0, 1),
-          w: clamp(Math.max(0.008, (boxW * lenFrac) / unrotViewport.width), 0.005, 1),
-          h: clamp(Math.max(0.01, boxH / unrotViewport.height), 0.008, 1)
-        }
-        searchMatches.push({ page: p, rects: [rect] })
-        idx = lower.indexOf(query, idx + query.length)
-      }
+      pageIndex = buildPageTextIndex(p, unrotViewport, textContent)
+      pageTextIndexCache.set(p, pageIndex)
+    }
+    const pageHits = searchPageTextIndex(pageIndex, query)
+    for (const hit of pageHits) {
+      searchMatches.push(hit)
     }
   }
 
@@ -1993,6 +2001,7 @@ async function manualFlushAllSaves(showConfirmation = true): Promise<void> {
     return
   }
   setSaveIndicator('saving')
+  lastLocalStorageWriteAt = Date.now()
   try {
     await persistDocAnnotations(docSummary.docId, annotations, bookmarks)
     scheduleProgressSave(true)
@@ -2000,7 +2009,7 @@ async function manualFlushAllSaves(showConfirmation = true): Promise<void> {
     if (showConfirmation) {
       showToast(
         `✓ 已保存 ${annotations.length} 条批注、${bookmarks.length} 个书签与当前阅读进度（下次打开自动恢复）`,
-        docController && !docController.readOnly && annotations.length > 0
+        docController && !docController.readOnly && annotations.length > 0 && !hasPendingPdfDiskSave
           ? {
               actionLabel: '同时写回原 PDF',
               onAction: () => actionBakePdf.click(),
@@ -2152,6 +2161,7 @@ actionBakePdf.addEventListener('click', async () => {
     await docController.applyPdfBytes(baked)
     masterPdfBytes = baked
     currentSha256 = nextHash
+    hasPendingPdfDiskSave = true
     showToast(
       `已将 ${annotations.length} 条批注写入当前 PDF 标签页，按 Cmd/Ctrl+S 即可保存至原文件！`,
       { durationMs: 6500 }
@@ -2247,12 +2257,11 @@ inputImportJson.addEventListener('change', async () => {
   }
   try {
     const text = await file.text()
-    const parsed = JSON.parse(text) as {
-      annotations?: PdfAnnotation[]
-      bookmarks?: PdfBookmark[]
-    }
-    const incomingAnnots = Array.isArray(parsed.annotations) ? parsed.annotations : []
-    const incomingBookmarks = Array.isArray(parsed.bookmarks) ? parsed.bookmarks : []
+    const {
+      annotations: incomingAnnots,
+      bookmarks: incomingBookmarks,
+      skipped
+    } = parseImportedAnnotationsJson(text, pdfDoc?.numPages ?? 0)
     if (incomingAnnots.length === 0 && incomingBookmarks.length === 0) {
       showToast('所选 JSON 文件中未包含有效的批注或书签数据。')
       return
@@ -2260,23 +2269,34 @@ inputImportJson.addEventListener('change', async () => {
     pushUndoSnapshot()
     const byId = new Map(annotations.map((a) => [a.id, a]))
     for (const item of incomingAnnots) {
-      if (item && typeof item.id === 'string' && typeof item.page === 'number') {
-        byId.set(item.id, item)
-      }
+      byId.set(item.id, item)
     }
     annotations = [...byId.values()]
 
     const bmByPage = new Map(bookmarks.map((b) => [b.page, b]))
     for (const bm of incomingBookmarks) {
-      if (bm && typeof bm.page === 'number') {
-        bmByPage.set(bm.page, bm)
-      }
+      bmByPage.set(bm.page, bm)
     }
     bookmarks = [...bmByPage.values()].sort((a, b) => a.page - b.page)
-    await persistDocAnnotations(docSummary.docId, annotations, bookmarks)
-    await commitAnnotationsChange()
+
+    for (const slot of pageSlots) {
+      renderAnnotationsOnSlot(slot)
+    }
     updateProgressUI()
-    showToast(`已导入合并 ${incomingAnnots.length} 条批注与 ${incomingBookmarks.length} 个书签！`)
+    if (drawerOpen) {
+      renderDrawerContent()
+    }
+    setSaveIndicator('saving')
+    lastLocalStorageWriteAt = Date.now()
+    const res = await persistDocAnnotations(docSummary.docId, annotations, bookmarks)
+    if (res?.summary) {
+      docSummary = res.summary
+    }
+    setSaveIndicator('saved')
+    const skippedSuffix = skipped > 0 ? `（已跳过 ${skipped} 条无效或越界记录）` : ''
+    showToast(
+      `已导入合并 ${incomingAnnots.length} 条批注与 ${incomingBookmarks.length} 个书签！${skippedSuffix}`
+    )
   } catch {
     showToast('导入失败：JSON 格式无效。')
   }
@@ -2302,7 +2322,10 @@ viewportScrollEl.addEventListener(
   (e) => {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault()
-      adjustZoomByStep(e.deltaY < 0 ? 1 : -1)
+      zoomMode = 'custom'
+      zoomScale = computeWheelZoomScale(activeScale, e.deltaY, e.deltaMode)
+      rebuildPageLayout(true, 90)
+      scheduleProgressSave()
     }
   },
   { passive: false }
@@ -2331,12 +2354,18 @@ document.addEventListener('keydown', (e) => {
 
   const mod = e.metaKey || e.ctrlKey
   if (mod && e.key.toLowerCase() === 's') {
-    e.preventDefault()
     if (!noteModalBackdrop.hidden) {
+      e.preventDefault()
       void saveAndCloseAnnotationModal()
-    } else {
-      void manualFlushAllSaves(true)
+      return
     }
+    if (hasPendingPdfDiskSave) {
+      // Allow Orca's native Cmd/Ctrl+S save handler to persist the baked PDF bytes to disk.
+      void manualFlushAllSaves(false)
+      return
+    }
+    e.preventDefault()
+    void manualFlushAllSaves(true)
     return
   }
   if (mod && e.key.toLowerCase() === 'f') {
@@ -2414,14 +2443,28 @@ document.addEventListener('keydown', (e) => {
         setActiveTool('select')
       }
       break
-    case 'arrowleft':
+    case 'arrowleft': {
+      const hasHorizOverflow = viewportScrollEl.scrollWidth > viewportScrollEl.clientWidth + 4
+      if (!hasHorizOverflow && currentPage > 1) {
+        e.preventDefault()
+        scrollToPagePosition(currentPage - 1, 0, false)
+      }
+      break
+    }
     case 'pageup':
       if (currentPage > 1) {
         e.preventDefault()
         scrollToPagePosition(currentPage - 1, 0, false)
       }
       break
-    case 'arrowright':
+    case 'arrowright': {
+      const hasHorizOverflow = viewportScrollEl.scrollWidth > viewportScrollEl.clientWidth + 4
+      if (!hasHorizOverflow && pdfDoc && currentPage < pdfDoc.numPages) {
+        e.preventDefault()
+        scrollToPagePosition(currentPage + 1, 0, false)
+      }
+      break
+    }
     case 'pagedown':
       if (pdfDoc && currentPage < pdfDoc.numPages) {
         e.preventDefault()
@@ -2431,15 +2474,33 @@ document.addEventListener('keydown', (e) => {
   }
 })
 
-async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Promise<void> {
+passwordFormEl.addEventListener('submit', (e) => {
+  e.preventDefault()
+  const pwd = inputPdfPassword.value
+  if (!pwd || masterPdfBytes.byteLength === 0) {
+    return
+  }
+  passwordFormEl.hidden = true
+  void loadPdfFromBytes(masterPdfBytes, isExternalReloadPending, pwd)
+})
+
+async function loadPdfFromBytes(
+  bytes: Uint8Array,
+  isExternalReload = false,
+  password?: string
+): Promise<void> {
   centerStateEl.hidden = false
+  passwordFormEl.hidden = true
   centerStateTextEl.textContent = '正在解析 PDF 文档…'
+  isExternalReloadPending = isExternalReload
+  hasPendingPdfDiskSave = false
 
   if (pageObserver) {
     pageObserver.disconnect()
     pageObserver = null
   }
   visiblePages.clear()
+  pageTextIndexCache.clear()
   for (const slot of pageSlots) {
     releaseSlotCanvas(slot)
   }
@@ -2451,7 +2512,7 @@ async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Pr
     pdfDoc = null
   }
 
-  masterPdfBytes = bytes.slice()
+  masterPdfBytes = bytes === masterPdfBytes ? bytes : bytes.slice()
   currentSha256 = await sha256HexFromBytes(masterPdfBytes)
 
   try {
@@ -2473,8 +2534,15 @@ async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Pr
   }
   refreshToolbarColorSwatches()
 
+  // Strip Orca-managed /Annots from the in-memory display copy so PDF.js renders external
+  // annotations normally while avoiding double-rendering Orca annotations on top of .annotation-layer.
+  const displayPrep = await stripOrcaAnnotationsForDisplay(masterPdfBytes)
+  const displayData =
+    displayPrep.bytes === masterPdfBytes ? masterPdfBytes.slice() : displayPrep.bytes
+
   const loadingTask = getDocument({
-    data: masterPdfBytes.slice(),
+    data: displayData,
+    ...(password ? { password } : {}),
     cMapUrl: CMAP_URL,
     cMapPacked: true,
     standardFontDataUrl: STANDARD_FONT_URL,
@@ -2485,7 +2553,24 @@ async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Pr
     verbosity: VerbosityLevel.ERRORS
   })
 
-  const loadedDoc = await loadingTask.promise
+  let loadedDoc: PDFDocumentProxy
+  try {
+    loadedDoc = await loadingTask.promise
+  } catch (err) {
+    const pwdErr = err as { name?: string; code?: number }
+    if (pwdErr?.name === 'PasswordException') {
+      centerStateEl.hidden = false
+      passwordFormEl.hidden = false
+      centerStateTextEl.textContent =
+        pwdErr.code === PasswordResponses.INCORRECT_PASSWORD
+          ? '密码不正确，请重新输入 PDF 打开密码：'
+          : '此 PDF 受密码保护，请输入打开密码：'
+      inputPdfPassword.value = ''
+      setTimeout(() => inputPdfPassword.focus(), 20)
+      return
+    }
+    throw err
+  }
   pdfDoc = loadedDoc
 
   const meta = await loadedDoc
@@ -2561,6 +2646,9 @@ async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Pr
     const searchLayerEl = document.createElement('div')
     searchLayerEl.className = 'search-hit-layer'
 
+    const linkLayerEl = document.createElement('div')
+    linkLayerEl.className = 'link-layer'
+
     const annotLayerEl = document.createElement('div')
     annotLayerEl.className = 'annotation-layer'
 
@@ -2568,7 +2656,7 @@ async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Pr
     badge.className = 'page-badge'
     badge.textContent = `${p} / ${loadedDoc.numPages}`
 
-    slotEl.append(searchLayerEl, annotLayerEl, badge)
+    slotEl.append(searchLayerEl, linkLayerEl, annotLayerEl, badge)
     frag.appendChild(slotEl)
 
     const slotState: PageSlotState = {
@@ -2576,6 +2664,7 @@ async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Pr
       baseWidth: defaultBaseW,
       baseHeight: defaultBaseH,
       slotEl,
+      linkLayerEl,
       annotLayerEl,
       searchLayerEl,
       canvasEl: null,
@@ -2592,12 +2681,6 @@ async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Pr
   pagesStageEl.appendChild(frag)
   centerStateEl.hidden = true
 
-  const docWithViewState = orca.document as unknown as {
-    getViewState?: () => { page?: number; scrollRatio?: number } | null
-  }
-  const ephemeralView =
-    typeof docWithViewState?.getViewState === 'function' ? docWithViewState.getViewState() : null
-
   if (resolved.pendingJump) {
     const jump = resolved.pendingJump
     scrollToPagePosition(jump.page, jump.scrollRatio ?? 0, false)
@@ -2607,8 +2690,6 @@ async function loadPdfFromBytes(bytes: Uint8Array, isExternalReload = false): Pr
         jumpToAnnotation(targetAnn)
       }
     }
-  } else if (ephemeralView && typeof ephemeralView.page === 'number') {
-    scrollToPagePosition(ephemeralView.page, ephemeralView.scrollRatio ?? 0, false)
   } else if (
     !isExternalReload &&
     autoRestoreEnabled &&
@@ -2640,6 +2721,38 @@ async function boot(): Promise<void> {
   orca.on('theme', () => {
     applyReadingThemeUI()
   })
+
+  orca.on('editor.flush', () => {
+    hasPendingPdfDiskSave = false
+  })
+
+  if (orca.storage && typeof orca.storage.onDidChange === 'function') {
+    orca.storage.onDidChange((change) => {
+      if (!docSummary || change.key !== docStorageKey(docSummary.docId)) {
+        return
+      }
+      // Ignore echoes immediately following our own write
+      if (Date.now() - lastLocalStorageWriteAt < 800) {
+        return
+      }
+      const targetDocId = docSummary.docId
+      void orca.storage.get(change.key).then((raw) => {
+        if (!docSummary || docSummary.docId !== targetDocId) {
+          return
+        }
+        const next = parseDocAnnotations(targetDocId, raw)
+        annotations = next.annotations
+        bookmarks = next.bookmarks
+        for (const slot of pageSlots) {
+          renderAnnotationsOnSlot(slot)
+        }
+        updateProgressUI()
+        if (drawerOpen && (activeDrawerTab === 'annotations' || activeDrawerTab === 'bookmarks')) {
+          renderDrawerContent()
+        }
+      })
+    })
+  }
 
   if (orca.plugin && typeof orca.plugin.on === 'function') {
     orca.plugin.on('pdf.navigate', (payload) => {

@@ -119,6 +119,34 @@ test('persists reading progress, annotations, baked hash continuity, and resumes
   assert.equal(afterOpen.pendingJump?.page, 5)
   assert.equal(afterOpen.pendingJump?.annotationId, 'hl1')
 
+  // 7. Update custom title, reset progress, and verify snapshot
+  const renamed = await worker.request('pdf.updateDocMeta', {
+    docId,
+    customTitle: 'ResNet 论文精读',
+    resetProgress: true
+  })
+  assert.equal(renamed.summary?.customTitle, 'ResNet 论文精读')
+  assert.equal(renamed.summary?.currentPage, 1)
+  assert.equal(renamed.summary?.furthestPage, 1)
+  assert.equal(renamed.summary?.completed, false)
+
+  const snap = await worker.request('pdf.getSnapshot', { rescan: false })
+  assert.equal(snap.recentAnnotations.length, 1)
+  assert.equal(snap.recentAnnotations[0].docTitle, 'ResNet 论文精读')
+
+  // 8. Delete record and verify graceful recovery if open editor later sends progress with sha256
+  const removed = await worker.request('pdf.removeDocRecord', { docId })
+  assert.equal(removed.removed, true)
+
+  const recovered = await worker.request('pdf.updateProgress', {
+    docId,
+    sha256: SAMPLE_HASH_2,
+    currentPage: 3,
+    totalPages: 20,
+    scrollRatio: 0.2
+  })
+  assert.equal(recovered.summary.currentPage, 3)
+
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

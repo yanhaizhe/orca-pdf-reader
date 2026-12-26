@@ -36,6 +36,7 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
 
   const openCalls: unknown[] = []
   const metaCalls: unknown[] = []
+  const removeCalls: unknown[] = []
 
   const snapshot: LibrarySnapshot = {
     workspaceId: 'ws-books',
@@ -89,8 +90,24 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
       },
       'pdf.updateDocMeta': (input) => {
         metaCalls.push(input)
-        doc.completed = Boolean((input as { completed?: boolean }).completed)
+        const payload = input as { completed?: boolean; resetProgress?: boolean; customTitle?: string }
+        if (payload.completed !== undefined) {
+          doc.completed = payload.completed
+        }
+        if (payload.resetProgress) {
+          doc.currentPage = 1
+          doc.furthestPage = 1
+          doc.scrollRatio = 0
+          doc.completed = false
+        }
+        if (payload.customTitle !== undefined) {
+          doc.customTitle = payload.customTitle || undefined
+        }
         return { summary: doc }
+      },
+      'pdf.removeDocRecord': (input) => {
+        removeCalls.push(input)
+        return { removed: true }
       }
     }
   })
@@ -127,6 +144,16 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
   await view.select({ label: 'PDF 管理标签页' }, 'progress')
   await view.press({ role: 'button', text: '标记读完' })
   assert.equal(metaCalls.length, 1)
+
+  // Reset progress button works
+  await view.press({ label: '重置 ddia.pdf 进度' })
+  assert.equal(metaCalls.length, 2)
+
+  // Delete requires two-step confirmation (first click must NOT call removeDocRecord)
+  await view.press({ label: '删除 ddia.pdf 记录' })
+  assert.equal(removeCalls.length, 0)
+  await view.press({ role: 'button', text: '确认删除' })
+  assert.equal(removeCalls.length, 1)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

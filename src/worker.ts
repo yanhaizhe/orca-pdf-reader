@@ -1,7 +1,8 @@
 // Plugin background worker: scans workspace PDFs, manages atomic progress & annotation storage,
 // serves custom editor & sidebar panel RPCs, handles palette commands, and updates the status bar.
 import { createHash } from 'node:crypto'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { readdir, stat } from 'node:fs/promises'
 import { basename, extname, join, relative, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -47,8 +48,33 @@ const SKIPPED_SCAN_DIRS = new Set([
   'venv'
 ])
 
-/** Cache `${absPath}:${size}:${mtimeMs}` -> sha256 to avoid rehashing unchanged workspace PDFs. */
+const MAX_HASH_CACHE_ENTRIES = 500
+const HASH_CONCURRENCY = 4
+
+/** LRU cache `${absPath}:${size}:${mtimeMs}` -> sha256 to avoid rehashing unchanged workspace PDFs. */
 const fileHashCache = new Map<string, string>()
+
+function getCachedHash(key: string): string | undefined {
+  const value = fileHashCache.get(key)
+  if (value !== undefined) {
+    // Refresh recency for LRU eviction
+    fileHashCache.delete(key)
+    fileHashCache.set(key, value)
+  }
+  return value
+}
+
+function setCachedHash(key: string, sha256: string): void {
+  if (fileHashCache.has(key)) {
+    fileHashCache.delete(key)
+  } else if (fileHashCache.size >= MAX_HASH_CACHE_ENTRIES) {
+    const oldest = fileHashCache.keys().next().value
+    if (oldest !== undefined) {
+      fileHashCache.delete(oldest)
+    }
+  }
+  fileHashCache.set(key, sha256)
+}
 
 function isRemoteOrUnsupportedPath(hostId: string | null, wsPath: string): boolean {
   if (hostId !== null && hostId !== 'local') {
@@ -62,19 +88,31 @@ function isRemoteOrUnsupportedPath(hostId: string | null, wsPath: string): boole
   )
 }
 
+function streamFileSha256(absPath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(absPath)
+    stream.on('data', (chunk) => {
+      hash.update(chunk)
+    })
+    stream.on('end', () => {
+      resolve(hash.digest('hex'))
+    })
+    stream.on('error', (err) => {
+      reject(err)
+    })
+  })
+}
+
 async function computeFileSha256(absPath: string, size: number, mtimeMs: number): Promise<string | null> {
   const cacheKey = `${absPath}:${size}:${Math.floor(mtimeMs)}`
-  const cached = fileHashCache.get(cacheKey)
+  const cached = getCachedHash(cacheKey)
   if (cached) {
     return cached
   }
   try {
-    const bytes = await readFile(absPath)
-    const sha256 = createHash('sha256').update(bytes).digest('hex')
-    if (fileHashCache.size > 500) {
-      fileHashCache.clear()
-    }
-    fileHashCache.set(cacheKey, sha256)
+    const sha256 = await streamFileSha256(absPath)
+    setCachedHash(cacheKey, sha256)
     return sha256
   } catch {
     return null
@@ -87,10 +125,16 @@ async function scanDirectoryForPdfs(
   workspaceName: string,
   index: LibraryIndex
 ): Promise<WorkspacePdfFile[]> {
-  const results: WorkspacePdfFile[] = []
+  const candidates: Array<{
+    fullPath: string
+    relativePath: string
+    fileName: string
+    sizeBytes: number
+    mtimeMs: number
+  }> = []
 
   async function walk(currentDir: string, depth: number): Promise<void> {
-    if (depth > MAX_SCAN_DEPTH || results.length >= MAX_SCANNED_PDFS) {
+    if (depth > MAX_SCAN_DEPTH || candidates.length >= MAX_SCANNED_PDFS) {
       return
     }
     let entries
@@ -100,7 +144,7 @@ async function scanDirectoryForPdfs(
       return
     }
     for (const entry of entries) {
-      if (results.length >= MAX_SCANNED_PDFS) {
+      if (candidates.length >= MAX_SCANNED_PDFS) {
         return
       }
       if (entry.name.startsWith('.')) {
@@ -117,21 +161,13 @@ async function scanDirectoryForPdfs(
           if (!info.isFile() || info.size <= 0 || info.size > MAX_PDF_SCAN_BYTES) {
             continue
           }
-          const sha256 = await computeFileSha256(fullPath, info.size, info.mtimeMs)
-          if (!sha256) {
-            continue
-          }
           const relPath = relative(rootPath, fullPath).split(sep).join('/')
-          const matched = findMatchingDoc(index, sha256)
-          results.push({
-            workspaceId,
-            workspaceName,
+          candidates.push({
+            fullPath,
             relativePath: relPath,
             fileName: entry.name,
             sizeBytes: info.size,
-            mtimeMs: info.mtimeMs,
-            sha256,
-            docId: matched?.docId ?? null
+            mtimeMs: info.mtimeMs
           })
         } catch {
           // Skip unreadable files quietly.
@@ -141,6 +177,34 @@ async function scanDirectoryForPdfs(
   }
 
   await walk(rootPath, 0)
+
+  const results: WorkspacePdfFile[] = []
+  let cursor = 0
+  const workers = Array.from(
+    { length: Math.min(HASH_CONCURRENCY, Math.max(1, candidates.length)) },
+    async () => {
+      while (cursor < candidates.length) {
+        const item = candidates[cursor++]
+        const sha256 = await computeFileSha256(item.fullPath, item.sizeBytes, item.mtimeMs)
+        if (!sha256) {
+          continue
+        }
+        const matched = findMatchingDoc(index, sha256)
+        results.push({
+          workspaceId,
+          workspaceName,
+          relativePath: item.relativePath,
+          fileName: item.fileName,
+          sizeBytes: item.sizeBytes,
+          mtimeMs: item.mtimeMs,
+          sha256,
+          docId: matched?.docId ?? null
+        })
+      }
+    }
+  )
+  await Promise.all(workers)
+
   results.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relativePath.localeCompare(b.relativePath))
   return results
 }
@@ -167,6 +231,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cachedWorkspacePdfs: WorkspacePdfFile[] = []
   let cachedWorkspaceId: string | null = null
   let cachedWorkspaceName: string | null = null
+  let hasScannedWorkspace = false
 
   function serialize<T>(fn: () => Promise<T>): Promise<T> {
     const next = mutationChain.then(fn, fn)
@@ -286,10 +351,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       cachedWorkspaceId = null
       cachedWorkspaceName = null
       cachedWorkspacePdfs = []
+      hasScannedWorkspace = false
       return { workspaceId: null, workspaceName: null, pdfs: [] }
     }
 
-    if (!force && focusedId === cachedWorkspaceId && cachedWorkspacePdfs.length > 0) {
+    if (!force && hasScannedWorkspace && focusedId === cachedWorkspaceId) {
       return {
         workspaceId: cachedWorkspaceId,
         workspaceName: cachedWorkspaceName,
@@ -316,6 +382,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       cachedWorkspaceId = focusedId
       cachedWorkspaceName = focusedName
       cachedWorkspacePdfs = []
+      hasScannedWorkspace = true
       return { workspaceId: focusedId, workspaceName: focusedName, pdfs: [] }
     }
 
@@ -352,6 +419,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     cachedWorkspaceId = focusedId
     cachedWorkspaceName = focusedName
     cachedWorkspacePdfs = scanned
+    hasScannedWorkspace = true
     return { workspaceId: focusedId, workspaceName: focusedName, pdfs: scanned }
   }
 
@@ -364,9 +432,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       .sort((a, b) => b.lastReadAt - a.lastReadAt)
       .slice(0, 20)
 
+    const loaded = await Promise.all(
+      docs.map(async (doc) => ({
+        doc,
+        data: await readDocData(doc.docId)
+      }))
+    )
+
     const items: AnnotationSummaryItem[] = []
-    for (const doc of docs) {
-      const data = await readDocData(doc.docId)
+    for (const { doc, data } of loaded) {
       const docTitle = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
       for (const annotation of data.annotations) {
         items.push({
@@ -382,10 +456,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return items.slice(0, limit)
   }
 
-  function notifyPanels(index: LibraryIndex, updatedDocId?: string): void {
+  function notifyPanels(
+    index: LibraryIndex,
+    updatedDocId?: string,
+    kind: 'progress' | 'annotations' | 'meta' | 'workspace' = 'meta'
+  ): void {
     postEvent('pdf.libraryChanged', {
       lastActiveDocId: index.lastActiveDocId,
-      ...(updatedDocId !== undefined ? { updatedDocId } : {})
+      ...(updatedDocId !== undefined ? { updatedDocId } : {}),
+      kind
     })
   }
 
@@ -408,7 +487,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   registerHandler(
     'pdf.resolveDocument',
     async (input: ResolveDocumentInput): Promise<ResolveDocumentOutput> => {
-      if (cachedWorkspacePdfs.length === 0) {
+      if (!hasScannedWorkspace) {
         await refreshWorkspaceScan(false).catch(() => undefined)
       }
 
@@ -518,11 +597,38 @@ export default function activate(orca: OrcaWorkerApi): void {
   registerHandler('pdf.updateProgress', async (input: UpdateProgressInput) => {
     return serialize(async () => {
       const index = await readIndex()
-      const existing = index.docs[input.docId]
+      let existing = index.docs[input.docId]
       if (!existing) {
-        throw Object.assign(new Error(`Unknown document: ${input.docId}`), {
-          code: 'invalid_params'
-        })
+        if (!input.sha256) {
+          throw Object.assign(new Error(`Unknown document: ${input.docId}`), {
+            code: 'invalid_params'
+          })
+        }
+        // Gracefully re-register if the record was deleted from the sidebar while still open in an editor tab.
+        const matchedFile = cachedWorkspacePdfs.find((f) => f.sha256 === input.sha256)
+        existing = {
+          docId: input.docId,
+          sha256: input.sha256,
+          knownHashes: [input.sha256],
+          title: matchedFile ? matchedFile.fileName.replace(/\.pdf$/i, '') : `PDF ${input.sha256.slice(0, 8)}`,
+          fileName: matchedFile?.fileName,
+          relativePath: matchedFile?.relativePath,
+          workspaceId: matchedFile?.workspaceId ?? cachedWorkspaceId ?? undefined,
+          totalPages: Math.max(1, input.totalPages || 1),
+          currentPage: 1,
+          furthestPage: 1,
+          scrollRatio: 0,
+          zoomMode: input.zoomMode || 'fit-width',
+          zoomScale: input.zoomScale || 1,
+          rotation: input.rotation || 0,
+          readingTheme: input.readingTheme || 'original',
+          annotationCount: 0,
+          bookmarkCount: 0,
+          totalReadingSeconds: 0,
+          lastReadAt: Date.now(),
+          completed: false
+        }
+        index.docs[input.docId] = existing
       }
 
       const totalPages =
@@ -566,7 +672,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       await writeIndex(index)
       await refreshStatusBar(index)
-      notifyPanels(index, existing.docId)
+      notifyPanels(index, existing.docId, 'progress')
       return { summary: existing }
     })
   })
@@ -594,7 +700,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       await writeIndex(index)
       await refreshStatusBar(index)
-      notifyPanels(index, docId)
+      notifyPanels(index, docId, 'annotations')
       return { summary, data: nextData }
     })
   })
@@ -679,7 +785,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let targetRelativePath = input.relativePath ?? summary?.relativePath
 
     if (!targetRelativePath && summary) {
-      if (cachedWorkspacePdfs.length === 0) {
+      if (!hasScannedWorkspace) {
         await refreshWorkspaceScan(false).catch(() => undefined)
       }
       const byHash = cachedWorkspacePdfs.find(
@@ -735,6 +841,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       return { opened: true }
     } catch (err) {
+      // If the file was moved/renamed inside the workspace, rescan once by hash and retry.
+      if (summary) {
+        const refreshed = await refreshWorkspaceScan(true).catch(() => null)
+        const relocated = refreshed?.pdfs.find(
+          (f) => f.sha256 === summary.sha256 || summary.knownHashes.includes(f.sha256)
+        )
+        if (relocated && relocated.relativePath !== targetRelativePath) {
+          try {
+            await orca.host.call('editor.open', {
+              workspaceId: relocated.workspaceId,
+              path: relocated.relativePath
+            })
+            return { opened: true }
+          } catch {
+            // Fall through to original error
+          }
+        }
+      }
       return {
         opened: false,
         reason: err instanceof Error ? err.message : '无法在编辑器中打开该文件'
@@ -835,7 +959,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const ws = await refreshWorkspaceScan(true)
     const index = await readIndex()
     await refreshStatusBar(index)
-    notifyPanels(index)
+    notifyPanels(index, undefined, 'workspace')
     return ws.workspaceId
       ? `已在工作区「${ws.workspaceName ?? ws.workspaceId}」扫描到 ${ws.pdfs.length} 个 PDF 文件`
       : '当前未聚焦任何工作区。'
@@ -846,7 +970,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await refreshWorkspaceScan(true).catch(() => undefined)
     const index = await readIndex()
     await refreshStatusBar(index)
-    notifyPanels(index)
+    notifyPanels(index, undefined, 'workspace')
   })
 
   // Initialize status bar asynchronously on worker startup.

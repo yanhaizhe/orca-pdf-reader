@@ -14,7 +14,7 @@
 - **连续批注工具**：支持切换「高亮 (`H`) / 下划线 (`U`) / 删除线 (`S`) / 便签 (`N`) / 区域框选 (`R`，适合图表、公式与扫描版 PDF) / 自由手绘画笔 (`P`)」，并支持 `Cmd/Ctrl + Z` / `Cmd/Ctrl + Shift + Z` 多步撤销重做。
 - **无损保存与原生 PDF 写回**：
   - 所有批注与书签默认实时保存在插件私有存储（`orca.storage`）中，**不会弄脏 Git 工作区原文件**；
-  - 点击右上角 **「保存 / 导出」** 可随时将全部批注按 ISO 32000 `/Annots` 标准**幂等写回当前 PDF 标签页**（兼容 macOS 预览、Adobe Acrobat、Chrome 与 Zotero），或另存为带批注 PDF、导出结构化 **Markdown 阅读笔记** 及 `.annotations.json` 备份。
+  - 点击右上角 **「导出 / 写回」** 可随时将全部批注按 ISO 32000 `/Annots` 标准**幂等写回当前 PDF 标签页**（兼容 macOS 预览、Adobe Acrobat、Chrome 与 Zotero），或另存为带批注 PDF、导出结构化 **Markdown 阅读笔记** 及 `.annotations.json` 备份。
 
 ### 3. 自动保持阅读进度与右侧书架联动
 - **像素级进度恢复**：实时记录当前页码、页内精确滚动比例（`scrollRatio`）、最远阅读页、缩放模式、阅读主题与有效阅读时长；重新打开 PDF 时自动回到上次读到的段落。
@@ -42,7 +42,7 @@ orca plugin check . --json
 orca plugin test . --json
 
 # TypeScript 严格类型检查
-npx tsc -p .
+npx -p typescript tsc -p .
 
 # 在 Orca 中以开发模式加载体验
 orca plugin dev watch .

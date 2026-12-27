@@ -1,5 +1,8 @@
 // Unit tests for the background worker: reading progress persistence, furthest-page tracking,
 // baked-PDF hash continuity, annotation/bookmark storage, Markdown export, and editor.open jumps.
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerMain from './worker'
 
@@ -149,4 +152,106 @@ test('persists reading progress, annotations, baked hash continuity, and resumes
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('lists workspace Markdown files lazily, reads headings, appends safely, and opens .md files', async () => {
+  const wsDir = await mkdtemp(join(tmpdir(), 'orca-pdf-md-test-'))
+  try {
+    await writeFile(
+      join(wsDir, 'notes.md'),
+      '# Paper Notes\n\n## Method\nInitial note.\n\n## Results\nPending.\n',
+      'utf8'
+    )
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write'],
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-md',
+          branch: 'main',
+          displayName: 'notes-repo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-md',
+              kind: 'folder',
+              name: 'notes-repo',
+              path: wsDir,
+              branch: null,
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'editor.open': { opened: true }
+      }
+    })
+
+    const worker = await mountWorker(workerMain, { host })
+
+    // 1. Lazily list workspace .md files
+    const listed = await worker.request('pdf.listWorkspaceMdFiles', { rescan: true })
+    assert.equal(listed.workspaceId, 'ws-md')
+    assert.equal(listed.files.length, 1)
+    assert.equal(listed.files[0].relativePath, 'notes.md')
+
+    // 2. Read headings from notes.md
+    const hRes = await worker.request('pdf.readMdHeadings', {
+      workspaceId: 'ws-md',
+      relativePath: 'notes.md'
+    })
+    assert.deepEqual(
+      hRes.headings.map((h) => h.text),
+      ['Paper Notes', 'Method', 'Results']
+    )
+
+    // 3. Append excerpt under "## Method"
+    const appendRes = await worker.request('pdf.appendToMd', {
+      workspaceId: 'ws-md',
+      relativePath: 'notes.md',
+      heading: 'Method',
+      createIfMissing: false,
+      content: '> Quoted theorem\n\nMy **Markdown** remark'
+    })
+    assert.equal(appendRes.written, true)
+
+    const updatedText = await readFile(join(wsDir, 'notes.md'), 'utf8')
+    assert.ok(updatedText.indexOf('> Quoted theorem') > updatedText.indexOf('## Method'))
+    assert.ok(updatedText.indexOf('> Quoted theorem') < updatedText.indexOf('## Results'))
+
+    // 4. Create new nested .md file when createIfMissing=true
+    const createdRes = await worker.request('pdf.appendToMd', {
+      workspaceId: 'ws-md',
+      relativePath: 'reading/new-note.md',
+      createIfMissing: true,
+      content: '> First excerpt'
+    })
+    assert.equal(createdRes.written, true)
+    const createdText = await readFile(join(wsDir, 'reading/new-note.md'), 'utf8')
+    assert.ok(createdText.includes('# new-note'))
+    assert.ok(createdText.includes('> First excerpt'))
+
+    // 5. Reject path traversal attempts
+    const badRes = await worker.request('pdf.appendToMd', {
+      workspaceId: 'ws-md',
+      relativePath: '../escape.md',
+      createIfMissing: true,
+      content: 'blocked'
+    })
+    assert.equal(badRes.written, false)
+
+    // 6. Open linked .md file in Orca editor
+    const openMdRes = await worker.request('pdf.openMdFile', {
+      workspaceId: 'ws-md',
+      relativePath: 'notes.md'
+    })
+    assert.equal(openMdRes.opened, true)
+    assert.equal(host.callsOf('editor.open').length, 1)
+
+    await worker.deactivate()
+  } finally {
+    await rm(wsDir, { recursive: true, force: true })
+  }
 })

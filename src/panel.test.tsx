@@ -35,6 +35,7 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
   }
 
   const openCalls: unknown[] = []
+  const openMdCalls: unknown[] = []
   const metaCalls: unknown[] = []
   const removeCalls: unknown[] = []
 
@@ -72,7 +73,12 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
           color: 'green',
           rects: [{ x: 0.1, y: 0.3, w: 0.7, h: 0.03 }],
           quote: 'LSM-trees are typically able to sustain higher write throughput than B-trees.',
-          comment: '顺序写追加日志 vs 随机页写',
+          comment: '**核心对比**：顺序写追加日志 vs `B-tree` 随机页写',
+          linkedMd: {
+            workspaceId: 'ws-books',
+            relativePath: 'notes/storage-engines.md',
+            heading: 'LSM-Tree'
+          },
           createdAt: 1_760_000_000_000,
           updatedAt: 1_760_000_000_000
         }
@@ -86,6 +92,10 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
       'pdf.getSnapshot': () => snapshot,
       'pdf.openDocument': (input) => {
         openCalls.push(input)
+        return { opened: true }
+      },
+      'pdf.openMdFile': (input) => {
+        openMdCalls.push(input)
         return { opened: true }
       },
       'pdf.updateDocMeta': (input) => {
@@ -128,8 +138,15 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
     scrollRatio: 0.42
   })
 
-  // Switch to annotations tab and jump to annotation
+  // Switch to annotations tab, open linked MD, and jump to annotation
   await view.select({ label: 'PDF 管理标签页' }, 'notes')
+  await view.press({ role: 'button', text: '打开 MD' })
+  assert.equal(openMdCalls.length, 1)
+  assert.deepEqual(openMdCalls[0], {
+    workspaceId: 'ws-books',
+    relativePath: 'notes/storage-engines.md'
+  })
+
   await view.press({ role: 'button', text: '跳转定位' })
   assert.equal(openCalls.length, 2)
   assert.deepEqual(openCalls[1], {
@@ -139,6 +156,13 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
     page: 47,
     annotationId: 'ann_lsm'
   })
+
+  // Switch to MD 关联 tab: open linked MD page and jump back to PDF
+  await view.select({ label: 'PDF 管理标签页' }, 'links')
+  await view.press({ role: 'button', text: '打开 MD 页面' })
+  assert.equal(openMdCalls.length, 2)
+  await view.press({ role: 'button', text: '回到 PDF' })
+  assert.equal(openCalls.length, 3)
 
   // Switch back to progress tab and mark completed
   await view.select({ label: 'PDF 管理标签页' }, 'progress')

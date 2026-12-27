@@ -17,6 +17,7 @@ import {
 import {
   ANNOTATION_COLORS,
   annotationKindLabel,
+  cleanJson,
   computeProgressPercent,
   docStorageKey,
   exportAnnotationsToMarkdown,
@@ -25,6 +26,8 @@ import {
   type AreaAnnotation,
   type DocSummary,
   type InkAnnotation,
+  type MdHeadingItem,
+  type MdLinkRef,
   type NormalizedPoint,
   type NormalizedRect,
   type PdfAnnotation,
@@ -33,8 +36,10 @@ import {
   type ReaderTool,
   type ReadingTheme,
   type TextMarkupAnnotation,
+  type WorkspaceMdFile,
   type ZoomMode
 } from '../src/types'
+import { formatAnnotationExcerptForMd } from '../src/md-utils'
 import {
   clamp,
   computeWheelZoomScale,
@@ -43,6 +48,11 @@ import {
   unrotatedToVisualPoint,
   visualToUnrotatedPoint
 } from './coords'
+import {
+  applyMarkdownFormatToTextarea,
+  renderMarkdownToFragment,
+  type MdFormatAction
+} from './markdown'
 import { bakeAnnotationsIntoPdf, stripOrcaAnnotationsForDisplay } from './pdf-bake'
 import {
   TextEncodedCMapReaderFactory,
@@ -165,13 +175,30 @@ const popoverColorsEl = $<HTMLDivElement>('popover-colors')
 const popUnderlineBtn = $<HTMLButtonElement>('pop-underline')
 const popStrikeBtn = $<HTMLButtonElement>('pop-strike')
 const popNoteBtn = $<HTMLButtonElement>('pop-note')
+const popLinkMdBtn = $<HTMLButtonElement>('pop-link-md')
 const popCopyBtn = $<HTMLButtonElement>('pop-copy')
 
 const noteModalBackdrop = $<HTMLDivElement>('note-modal-backdrop')
 const noteModalHeading = $<HTMLSpanElement>('note-modal-heading')
 const modalColorsEl = $<HTMLDivElement>('modal-colors')
 const noteModalQuote = $<HTMLDivElement>('note-modal-quote')
+const btnMdEdit = $<HTMLButtonElement>('btn-md-edit')
+const btnMdPreview = $<HTMLButtonElement>('btn-md-preview')
 const noteModalTextarea = $<HTMLTextAreaElement>('note-modal-textarea')
+const noteModalPreview = $<HTMLDivElement>('note-modal-preview')
+const btnCopyMdExcerpt = $<HTMLButtonElement>('btn-copy-md-excerpt')
+const btnToggleMdPicker = $<HTMLButtonElement>('btn-toggle-md-picker')
+const mdLinkedChipRow = $<HTMLDivElement>('md-linked-chip-row')
+const mdLinkedChipText = $<HTMLSpanElement>('md-linked-chip-text')
+const btnOpenLinkedMd = $<HTMLButtonElement>('btn-open-linked-md')
+const btnClearLinkedMd = $<HTMLButtonElement>('btn-clear-linked-md')
+const mdPickerPanel = $<HTMLDivElement>('md-picker-panel')
+const inputMdPath = $<HTMLInputElement>('input-md-path')
+const btnRefreshMdList = $<HTMLButtonElement>('btn-refresh-md-list')
+const mdFileListEl = $<HTMLDivElement>('md-file-list')
+const selectMdHeading = $<HTMLSelectElement>('select-md-heading')
+const chkAppendMd = $<HTMLInputElement>('chk-append-md')
+const chkOpenMdAfter = $<HTMLInputElement>('chk-open-md-after')
 const btnModalDelete = $<HTMLButtonElement>('btn-modal-delete')
 const btnModalCancel = $<HTMLButtonElement>('btn-modal-cancel')
 const btnModalSave = $<HTMLButtonElement>('btn-modal-save')
@@ -222,7 +249,15 @@ let editingAnnotationId: string | null = null
 let editingModalColor: AnnotationColor = 'yellow'
 let editingOriginalComment = ''
 let editingOriginalColor: AnnotationColor = 'yellow'
+let editingOriginalLinkedMdKey = ''
+let editingModalLinkedMd: MdLinkRef | null = null
 let isNewlyCreatedModalAnnotation = false
+let modalMode: 'edit' | 'preview' = 'edit'
+let mdWorkspaceId: string | null = null
+let cachedMdFiles: WorkspaceMdFile[] = []
+let mdFilesLoaded = false
+let mdHeadingsSeq = 0
+let mdHeadingsTimer: ReturnType<typeof setTimeout> | null = null
 
 let searchMatches: SearchMatch[] = []
 let activeSearchIndex = -1
@@ -257,6 +292,35 @@ function copyTextWithGesture(text: string): boolean {
   }
   ta.remove()
   return copied
+}
+
+function openExternalUrl(url: string): void {
+  if (orca.shell && typeof orca.shell.openExternal === 'function') {
+    void orca.shell.openExternal(url)
+  } else {
+    showToast(`外部链接：${url}`)
+  }
+}
+
+async function openWorkspaceMdFile(link: MdLinkRef): Promise<void> {
+  if (!orca.plugin || typeof orca.plugin.request !== 'function') {
+    showToast('当前环境无法打开工作区 Markdown 文件。')
+    return
+  }
+  try {
+    const res = await orca.plugin.request(
+      'pdf.openMdFile',
+      cleanJson({
+        ...(link.workspaceId ? { workspaceId: link.workspaceId } : {}),
+        relativePath: link.relativePath
+      })
+    )
+    if (!res.opened && res.reason) {
+      showToast(res.reason)
+    }
+  } catch (err) {
+    showToast(`打开 MD 失败：${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 function showToast(
@@ -568,15 +632,23 @@ function renderAnnotationsOnSlot(slot: PageSlotState): void {
           box.style.setProperty('--strike-color', colorDef.borderRgba)
         }
 
+        const linkSuffix = ann.linkedMd?.relativePath
+          ? `\n🔗 关联 MD：${ann.linkedMd.relativePath}${ann.linkedMd.heading ? ` (§ ${ann.linkedMd.heading})` : ''}`
+          : ''
         if (ann.comment.trim()) {
-          box.title = `${annotationKindLabel(ann.kind)}：${ann.comment.trim()}`
+          box.title = `${annotationKindLabel(ann.kind)}：${ann.comment.trim()}${linkSuffix}`
           if (idx === ann.rects.length - 1) {
             const dot = document.createElement('span')
             dot.className = 'annot-has-comment-dot'
             box.appendChild(dot)
           }
         } else {
-          box.title = `${annotationKindLabel(ann.kind)}（点击添加备注或修改颜色）`
+          box.title = `${annotationKindLabel(ann.kind)}（点击添加 Markdown 备注或关联 MD）${linkSuffix}`
+        }
+        if (ann.linkedMd?.relativePath && idx === ann.rects.length - 1) {
+          const linkDot = document.createElement('span')
+          linkDot.className = 'annot-has-link-dot'
+          box.appendChild(linkDot)
         }
 
         box.addEventListener('click', (e) => {
@@ -595,8 +667,11 @@ function renderAnnotationsOnSlot(slot: PageSlotState): void {
       pin.style.left = `${vp.x * 100}%`
       pin.style.top = `${vp.y * 100}%`
       pin.style.background = colorDef.hex
-      pin.textContent = '✦'
-      pin.title = ann.comment.trim() ? `便签：${ann.comment.trim()}` : '点击编辑便签'
+      pin.textContent = ann.linkedMd?.relativePath ? '🔗' : '✦'
+      const linkSuffix = ann.linkedMd?.relativePath ? `\n🔗 ${ann.linkedMd.relativePath}` : ''
+      pin.title = ann.comment.trim()
+        ? `便签：${ann.comment.trim()}${linkSuffix}`
+        : `点击编辑便签${linkSuffix}`
       pin.addEventListener('click', (e) => {
         e.stopPropagation()
         openAnnotationModal(ann.id, false)
@@ -613,13 +688,19 @@ function renderAnnotationsOnSlot(slot: PageSlotState): void {
       box.style.height = `${vr.h * 100}%`
       box.style.borderColor = colorDef.borderRgba
       box.style.background = colorDef.fillRgba.replace(/0\.\d+\)$/, '0.16)')
+      const linkSuffix = ann.linkedMd?.relativePath ? `\n🔗 ${ann.linkedMd.relativePath}` : ''
       box.title = ann.comment.trim()
-        ? `区域批注：${ann.comment.trim()}`
-        : '区域框选（点击添加说明）'
+        ? `区域批注：${ann.comment.trim()}${linkSuffix}`
+        : `区域框选（点击添加说明）${linkSuffix}`
       if (ann.comment.trim()) {
         const dot = document.createElement('span')
         dot.className = 'annot-has-comment-dot'
         box.appendChild(dot)
+      }
+      if (ann.linkedMd?.relativePath) {
+        const linkDot = document.createElement('span')
+        linkDot.className = 'annot-has-link-dot'
+        box.appendChild(linkDot)
       }
       box.addEventListener('click', (e) => {
         e.stopPropagation()
@@ -1317,7 +1398,8 @@ function createTextMarkupFromDraft(
   draft: PendingSelectionDraft,
   kind: 'highlight' | 'underline' | 'strikethrough',
   color: AnnotationColor,
-  openCommentEditor = false
+  openCommentEditor = false,
+  expandMdPicker = false
 ): void {
   const now = Date.now()
   const ann: TextMarkupAnnotation = {
@@ -1337,7 +1419,7 @@ function createTextMarkupFromDraft(
   hideSelectionPopover()
   void commitAnnotationsChange([draft.page])
   if (openCommentEditor) {
-    openAnnotationModal(ann.id, true)
+    openAnnotationModal(ann.id, true, { expandMdPicker })
   }
 }
 
@@ -1432,7 +1514,14 @@ popStrikeBtn.addEventListener('click', () => {
 popNoteBtn.addEventListener('mousedown', (e) => e.preventDefault())
 popNoteBtn.addEventListener('click', () => {
   if (pendingSelection) {
-    createTextMarkupFromDraft(pendingSelection, 'highlight', activeColor, true)
+    createTextMarkupFromDraft(pendingSelection, 'highlight', activeColor, true, false)
+  }
+})
+
+popLinkMdBtn.addEventListener('mousedown', (e) => e.preventDefault())
+popLinkMdBtn.addEventListener('click', () => {
+  if (pendingSelection) {
+    createTextMarkupFromDraft(pendingSelection, 'highlight', activeColor, true, true)
   }
 })
 
@@ -1446,7 +1535,300 @@ popCopyBtn.addEventListener('click', () => {
   }
 })
 
-function openAnnotationModal(annotId: string, newlyCreated: boolean): void {
+function mdLinkKey(link: MdLinkRef | null | undefined): string {
+  if (!link?.relativePath) {
+    return ''
+  }
+  return `${link.workspaceId ?? ''}::${link.relativePath}::${link.heading ?? ''}`
+}
+
+function setModalMode(mode: 'edit' | 'preview'): void {
+  modalMode = mode
+  btnMdEdit.classList.toggle('active', mode === 'edit')
+  btnMdPreview.classList.toggle('active', mode === 'preview')
+  noteModalTextarea.hidden = mode !== 'edit'
+  noteModalPreview.hidden = mode !== 'preview'
+  if (mode === 'preview') {
+    noteModalPreview.replaceChildren()
+    const raw = noteModalTextarea.value.trim()
+    if (!raw) {
+      const empty = document.createElement('span')
+      empty.style.color = 'var(--pdf-muted-fg)'
+      empty.textContent = '暂无批注内容可预览。'
+      noteModalPreview.appendChild(empty)
+    } else {
+      noteModalPreview.appendChild(
+        renderMarkdownToFragment(raw, { onOpenLink: openExternalUrl })
+      )
+    }
+  }
+}
+
+btnMdEdit.addEventListener('click', () => {
+  setModalMode('edit')
+  noteModalTextarea.focus()
+})
+
+btnMdPreview.addEventListener('click', () => {
+  setModalMode('preview')
+})
+
+for (const fmtBtn of document.querySelectorAll<HTMLButtonElement>('[data-md-fmt]')) {
+  fmtBtn.addEventListener('click', () => {
+    if (modalMode !== 'edit') {
+      setModalMode('edit')
+    }
+    const action = fmtBtn.dataset.mdFmt as MdFormatAction
+    applyMarkdownFormatToTextarea(noteModalTextarea, action)
+  })
+}
+
+function refreshLinkedMdChipUI(): void {
+  if (editingModalLinkedMd?.relativePath) {
+    const h = editingModalLinkedMd.heading ? ` · § ${editingModalLinkedMd.heading}` : ''
+    mdLinkedChipText.textContent = `📄 ${editingModalLinkedMd.relativePath}${h}`
+    mdLinkedChipRow.hidden = false
+  } else {
+    mdLinkedChipRow.hidden = true
+  }
+}
+
+function renderMdHeadingOptions(headings: MdHeadingItem[], selectedHeading?: string): void {
+  selectMdHeading.replaceChildren()
+  const eofOpt = document.createElement('option')
+  eofOpt.value = ''
+  eofOpt.textContent = '文件末尾'
+  selectMdHeading.appendChild(eofOpt)
+
+  for (const h of headings) {
+    const opt = document.createElement('option')
+    opt.value = h.text
+    const indent = '\u00a0\u00a0'.repeat(Math.max(0, h.level - 1))
+    opt.textContent = `${indent}${'#'.repeat(h.level)} ${h.text}`
+    selectMdHeading.appendChild(opt)
+  }
+
+  if (selectedHeading && headings.some((h) => h.text === selectedHeading)) {
+    selectMdHeading.value = selectedHeading
+  } else {
+    selectMdHeading.value = ''
+  }
+}
+
+function scheduleLoadHeadingsForMd(relativePath: string, preselectHeading?: string): void {
+  if (mdHeadingsTimer) {
+    clearTimeout(mdHeadingsTimer)
+    mdHeadingsTimer = null
+  }
+  const cleanPath = relativePath.trim()
+  if (!cleanPath || !orca.plugin || typeof orca.plugin.request !== 'function') {
+    renderMdHeadingOptions([], undefined)
+    return
+  }
+  const seq = ++mdHeadingsSeq
+  mdHeadingsTimer = setTimeout(async () => {
+    try {
+      const res = await orca.plugin.request(
+        'pdf.readMdHeadings',
+        cleanJson({
+          ...(mdWorkspaceId ? { workspaceId: mdWorkspaceId } : {}),
+          relativePath: cleanPath
+        })
+      )
+      if (seq !== mdHeadingsSeq) {
+        return
+      }
+      renderMdHeadingOptions(res.headings ?? [], preselectHeading)
+    } catch {
+      if (seq === mdHeadingsSeq) {
+        renderMdHeadingOptions([], undefined)
+      }
+    }
+  }, 150)
+}
+
+function renderMdFilePickerList(): void {
+  mdFileListEl.replaceChildren()
+  const query = inputMdPath.value.trim()
+  const lower = query.toLowerCase()
+  const matches = lower
+    ? cachedMdFiles.filter(
+        (f) =>
+          f.relativePath.toLowerCase().includes(lower) ||
+          f.fileName.toLowerCase().includes(lower)
+      )
+    : cachedMdFiles
+
+  const exactMatch =
+    query &&
+    cachedMdFiles.some(
+      (f) => f.relativePath.toLowerCase() === (query.endsWith('.md') ? lower : `${lower}.md`)
+    )
+
+  if (query && !exactMatch) {
+    const normalizedNew = /\.md$/i.test(query) ? query : `${query}.md`
+    const createBtn = document.createElement('button')
+    createBtn.type = 'button'
+    createBtn.className = 'md-file-option'
+    const pathSpan = document.createElement('span')
+    pathSpan.className = 'md-file-option-path'
+    pathSpan.textContent = `+ 新建并关联：${normalizedNew}`
+    const tag = document.createElement('span')
+    tag.className = 'md-file-option-tag'
+    tag.textContent = '新建'
+    createBtn.append(pathSpan, tag)
+    createBtn.addEventListener('click', () => {
+      inputMdPath.value = normalizedNew
+      editingModalLinkedMd = {
+        ...(mdWorkspaceId ? { workspaceId: mdWorkspaceId } : {}),
+        relativePath: normalizedNew
+      }
+      refreshLinkedMdChipUI()
+      renderMdHeadingOptions([], undefined)
+      renderMdFilePickerList()
+    })
+    mdFileListEl.appendChild(createBtn)
+  }
+
+  const visible = matches.slice(0, 40)
+  if (visible.length === 0 && !query) {
+    const empty = document.createElement('div')
+    empty.className = 'drawer-empty'
+    empty.style.padding = '10px'
+    empty.textContent = '当前工作区暂无 .md 文件，可在上方直接输入文件名（如 notes/reading.md）新建并关联。'
+    mdFileListEl.appendChild(empty)
+    return
+  }
+
+  for (const f of visible) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = `md-file-option${editingModalLinkedMd?.relativePath === f.relativePath ? ' selected' : ''}`
+    const pathSpan = document.createElement('span')
+    pathSpan.className = 'md-file-option-path'
+    pathSpan.textContent = `📄 ${f.relativePath}`
+    btn.appendChild(pathSpan)
+    btn.addEventListener('click', () => {
+      inputMdPath.value = f.relativePath
+      editingModalLinkedMd = {
+        workspaceId: f.workspaceId,
+        relativePath: f.relativePath
+      }
+      refreshLinkedMdChipUI()
+      scheduleLoadHeadingsForMd(f.relativePath)
+      renderMdFilePickerList()
+    })
+    mdFileListEl.appendChild(btn)
+  }
+}
+
+async function ensureMdFilesLoaded(rescan = false): Promise<void> {
+  if (mdFilesLoaded && !rescan) {
+    renderMdFilePickerList()
+    return
+  }
+  if (!orca.plugin || typeof orca.plugin.request !== 'function') {
+    return
+  }
+  mdFileListEl.replaceChildren()
+  const loading = document.createElement('div')
+  loading.className = 'drawer-empty'
+  loading.style.padding = '10px'
+  loading.textContent = '正在读取工作区 .md 文件列表…'
+  mdFileListEl.appendChild(loading)
+
+  try {
+    const res = await orca.plugin.request('pdf.listWorkspaceMdFiles', { rescan })
+    mdWorkspaceId = res.workspaceId
+    cachedMdFiles = res.files ?? []
+    mdFilesLoaded = true
+    renderMdFilePickerList()
+  } catch {
+    mdFileListEl.replaceChildren()
+    const errEl = document.createElement('div')
+    errEl.className = 'drawer-empty'
+    errEl.style.padding = '10px'
+    errEl.textContent = '无法读取工作区文件，请直接输入相对路径。'
+    mdFileListEl.appendChild(errEl)
+  }
+}
+
+btnToggleMdPicker.addEventListener('click', () => {
+  const nextHidden = !mdPickerPanel.hidden
+  mdPickerPanel.hidden = nextHidden
+  btnToggleMdPicker.textContent = nextHidden ? '选择 MD ▾' : '收起 MD ▴'
+  if (!nextHidden) {
+    void ensureMdFilesLoaded(false)
+    setTimeout(() => inputMdPath.focus(), 20)
+  }
+})
+
+btnRefreshMdList.addEventListener('click', () => {
+  void ensureMdFilesLoaded(true)
+})
+
+inputMdPath.addEventListener('input', () => {
+  renderMdFilePickerList()
+  const raw = inputMdPath.value.trim()
+  if (raw) {
+    const normalized = /\.md$/i.test(raw) ? raw : `${raw}.md`
+    editingModalLinkedMd = {
+      ...(mdWorkspaceId ? { workspaceId: mdWorkspaceId } : {}),
+      relativePath: normalized,
+      ...(selectMdHeading.value ? { heading: selectMdHeading.value } : {})
+    }
+    refreshLinkedMdChipUI()
+    scheduleLoadHeadingsForMd(normalized)
+  }
+})
+
+selectMdHeading.addEventListener('change', () => {
+  if (editingModalLinkedMd) {
+    editingModalLinkedMd = {
+      ...editingModalLinkedMd,
+      ...(selectMdHeading.value ? { heading: selectMdHeading.value } : { heading: undefined })
+    }
+    refreshLinkedMdChipUI()
+  }
+})
+
+btnOpenLinkedMd.addEventListener('click', () => {
+  if (editingModalLinkedMd) {
+    void openWorkspaceMdFile(editingModalLinkedMd)
+  }
+})
+
+btnClearLinkedMd.addEventListener('click', () => {
+  editingModalLinkedMd = null
+  inputMdPath.value = ''
+  renderMdHeadingOptions([], undefined)
+  chkAppendMd.checked = false
+  refreshLinkedMdChipUI()
+  renderMdFilePickerList()
+})
+
+btnCopyMdExcerpt.addEventListener('click', () => {
+  if (!editingAnnotationId || !docSummary) {
+    return
+  }
+  const ann = annotations.find((a) => a.id === editingAnnotationId)
+  if (!ann) {
+    return
+  }
+  const previewAnn: PdfAnnotation = {
+    ...ann,
+    comment: noteModalTextarea.value.trim()
+  }
+  const mdSnippet = formatAnnotationExcerptForMd(docSummary, previewAnn)
+  copyTextWithGesture(mdSnippet)
+  showToast('已复制 Markdown 引用片段（可直接粘贴到任意 .md 笔记）')
+})
+
+function openAnnotationModal(
+  annotId: string,
+  newlyCreated: boolean,
+  options?: { expandMdPicker?: boolean }
+): void {
   const ann = annotations.find((a) => a.id === annotId)
   if (!ann) {
     return
@@ -1455,6 +1837,8 @@ function openAnnotationModal(annotId: string, newlyCreated: boolean): void {
   editingModalColor = ann.color
   editingOriginalColor = ann.color
   editingOriginalComment = ann.comment.trim()
+  editingModalLinkedMd = ann.linkedMd ? { ...ann.linkedMd } : null
+  editingOriginalLinkedMdKey = mdLinkKey(ann.linkedMd)
   isNewlyCreatedModalAnnotation = newlyCreated
 
   noteModalHeading.textContent = `${annotationKindLabel(ann.kind)} · 第 ${ann.page} 页`
@@ -1477,13 +1861,38 @@ function openAnnotationModal(annotId: string, newlyCreated: boolean): void {
   refreshModalSwatches()
 
   noteModalTextarea.value = ann.comment
+  setModalMode('edit')
+
+  const shouldExpandMd = Boolean(options?.expandMdPicker)
+  inputMdPath.value = editingModalLinkedMd?.relativePath ?? ''
+  chkAppendMd.checked = shouldExpandMd
+  chkOpenMdAfter.checked = false
+  refreshLinkedMdChipUI()
+  renderMdHeadingOptions([], editingModalLinkedMd?.heading)
+
+  mdPickerPanel.hidden = !shouldExpandMd
+  btnToggleMdPicker.textContent = shouldExpandMd ? '收起 MD ▴' : '选择 MD ▾'
+  if (shouldExpandMd) {
+    void ensureMdFilesLoaded(false)
+  }
+  if (editingModalLinkedMd?.relativePath) {
+    scheduleLoadHeadingsForMd(editingModalLinkedMd.relativePath, editingModalLinkedMd.heading)
+  }
+
   noteModalBackdrop.hidden = false
-  setTimeout(() => noteModalTextarea.focus(), 20)
+  setTimeout(() => {
+    if (shouldExpandMd) {
+      inputMdPath.focus()
+    } else {
+      noteModalTextarea.focus()
+    }
+  }, 20)
 }
 
 function closeAnnotationModal(): void {
   noteModalBackdrop.hidden = true
   editingAnnotationId = null
+  editingModalLinkedMd = null
   isNewlyCreatedModalAnnotation = false
 }
 
@@ -1526,7 +1935,34 @@ async function saveAndCloseAnnotationModal(): Promise<void> {
   }
   const nextComment = noteModalTextarea.value.trim()
   const nextColor = editingModalColor
-  const changed = nextComment !== editingOriginalComment || nextColor !== editingOriginalColor
+  const rawTypedPath = inputMdPath.value.trim()
+  let nextLinkedMd: MdLinkRef | undefined = editingModalLinkedMd
+    ? { ...editingModalLinkedMd }
+    : undefined
+  if (!nextLinkedMd && rawTypedPath) {
+    const normalized = /\.md$/i.test(rawTypedPath) ? rawTypedPath : `${rawTypedPath}.md`
+    nextLinkedMd = {
+      ...(mdWorkspaceId ? { workspaceId: mdWorkspaceId } : {}),
+      relativePath: normalized
+    }
+  }
+  if (nextLinkedMd) {
+    if (selectMdHeading.value) {
+      nextLinkedMd.heading = selectMdHeading.value
+    } else {
+      delete nextLinkedMd.heading
+    }
+  }
+
+  const shouldAppendToMd = Boolean(chkAppendMd.checked && nextLinkedMd?.relativePath)
+  const shouldOpenMdAfter = Boolean(chkOpenMdAfter.checked && nextLinkedMd?.relativePath)
+  const nextLinkKey = mdLinkKey(nextLinkedMd)
+  const changed =
+    nextComment !== editingOriginalComment ||
+    nextColor !== editingOriginalColor ||
+    nextLinkKey !== editingOriginalLinkedMdKey ||
+    shouldAppendToMd
+
   if (!isNewlyCreatedModalAnnotation && !changed) {
     closeAnnotationModal()
     return
@@ -1534,14 +1970,62 @@ async function saveAndCloseAnnotationModal(): Promise<void> {
   if (!isNewlyCreatedModalAnnotation) {
     pushUndoSnapshot()
   }
+
   const target = annotations[idx]
   target.comment = nextComment
   target.color = nextColor
+  if (nextLinkedMd) {
+    target.linkedMd = nextLinkedMd
+  } else {
+    delete target.linkedMd
+  }
   target.updatedAt = Date.now()
   const page = target.page
+  const summarySnapshot = docSummary
   closeAnnotationModal()
+
+  let appendedLink: MdLinkRef | null = null
+  if (shouldAppendToMd && nextLinkedMd && summarySnapshot && orca.plugin?.request) {
+    try {
+      const snippet = formatAnnotationExcerptForMd(summarySnapshot, target)
+      const appendRes = await orca.plugin.request(
+        'pdf.appendToMd',
+        cleanJson({
+          ...(nextLinkedMd.workspaceId ? { workspaceId: nextLinkedMd.workspaceId } : {}),
+          relativePath: nextLinkedMd.relativePath,
+          ...(nextLinkedMd.heading ? { heading: nextLinkedMd.heading } : {}),
+          createIfMissing: true,
+          content: snippet
+        })
+      )
+      if (appendRes.written) {
+        target.linkedMd = {
+          ...(appendRes.workspaceId ? { workspaceId: appendRes.workspaceId } : {}),
+          relativePath: appendRes.relativePath,
+          ...(nextLinkedMd.heading ? { heading: nextLinkedMd.heading } : {}),
+          syncedAt: Date.now()
+        }
+        appendedLink = target.linkedMd
+        mdFilesLoaded = false
+      } else if (appendRes.reason) {
+        showToast(`写入 MD 失败：${appendRes.reason}`)
+      }
+    } catch (err) {
+      showToast(`写入 MD 失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   const ok = await commitAnnotationsChange([page])
-  if (ok) {
+  if (shouldOpenMdAfter && target.linkedMd) {
+    void openWorkspaceMdFile(target.linkedMd)
+  } else if (appendedLink) {
+    const linkToOpen = appendedLink
+    showToast(`✓ 已保存并写入摘录至 ${linkToOpen.relativePath}`, {
+      actionLabel: '打开 MD',
+      onAction: () => void openWorkspaceMdFile(linkToOpen),
+      durationMs: 5200
+    })
+  } else if (ok) {
     showToast('✓ 批注笔记已自动保存', { durationMs: 2200 })
   }
 }
@@ -1712,6 +2196,7 @@ function renderDrawerContent(): void {
         return (
           ann.comment.toLowerCase().includes(query) ||
           quote.includes(query) ||
+          (ann.linkedMd?.relativePath.toLowerCase().includes(query) ?? false) ||
           `p.${ann.page}`.includes(query)
         )
       })
@@ -1753,13 +2238,41 @@ function renderDrawerContent(): void {
 
       if (ann.comment.trim()) {
         const commentDiv = document.createElement('div')
-        commentDiv.className = 'annot-card-comment'
-        commentDiv.textContent = ann.comment.trim()
+        commentDiv.className = 'annot-card-comment md-content'
+        commentDiv.appendChild(
+          renderMarkdownToFragment(ann.comment.trim(), { onOpenLink: openExternalUrl })
+        )
         card.appendChild(commentDiv)
+      }
+
+      if (ann.linkedMd?.relativePath) {
+        const link = ann.linkedMd
+        const chip = document.createElement('button')
+        chip.type = 'button'
+        chip.className = 'annot-md-chip'
+        chip.textContent = `📄 ${link.relativePath}${link.heading ? ` · ${link.heading}` : ''}`
+        chip.title = `点击在 Orca 中打开 ${link.relativePath}`
+        chip.addEventListener('click', (e) => {
+          e.stopPropagation()
+          void openWorkspaceMdFile(link)
+        })
+        card.appendChild(chip)
       }
 
       const actions = document.createElement('div')
       actions.className = 'annot-card-actions'
+
+      const copyMdBtn = document.createElement('button')
+      copyMdBtn.type = 'button'
+      copyMdBtn.className = 'mini-btn'
+      copyMdBtn.textContent = '复制 MD'
+      copyMdBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        if (docSummary) {
+          copyTextWithGesture(formatAnnotationExcerptForMd(docSummary, ann))
+          showToast('已复制 Markdown 引用片段')
+        }
+      })
 
       const editBtn = document.createElement('button')
       editBtn.type = 'button'
@@ -1781,7 +2294,7 @@ function renderDrawerContent(): void {
         await commitAnnotationsChange([ann.page])
       })
 
-      actions.append(editBtn, delBtn)
+      actions.append(copyMdBtn, editBtn, delBtn)
       card.appendChild(actions)
       card.addEventListener('click', () => jumpToAnnotation(ann))
       drawerContentEl.appendChild(card)

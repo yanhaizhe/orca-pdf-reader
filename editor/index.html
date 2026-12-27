@@ -205,7 +205,8 @@
         <div class="toolbar-divider"></div>
         <button id="pop-underline" class="tb-btn" type="button" title="添加下划线"><u>U</u></button>
         <button id="pop-strike" class="tb-btn" type="button" title="添加删除线"><s>S</s></button>
-        <button id="pop-note" class="tb-btn" type="button" title="高亮并写批注">+ 批注</button>
+        <button id="pop-note" class="tb-btn" type="button" title="高亮并写 Markdown 批注">+ 批注</button>
+        <button id="pop-link-md" class="tb-btn" type="button" title="高亮并关联到工作区 Markdown 页面">🔗 关联 MD</button>
         <button id="pop-copy" class="tb-btn" type="button" title="复制选中文字">复制</button>
       </div>
 
@@ -216,11 +217,81 @@
             <div id="modal-colors" class="color-swatches"></div>
           </div>
           <div id="note-modal-quote" class="note-modal-quote" hidden></div>
+
+          <div class="md-editor-bar">
+            <div class="md-mode-tabs">
+              <button id="btn-md-edit" class="mini-btn active" type="button">编辑</button>
+              <button id="btn-md-preview" class="mini-btn" type="button">MD 预览</button>
+            </div>
+            <div class="md-format-btns">
+              <button class="mini-btn" type="button" data-md-fmt="bold" title="加粗 (**text**)"><b>B</b></button>
+              <button class="mini-btn" type="button" data-md-fmt="italic" title="斜体 (*text*)"><i>I</i></button>
+              <button class="mini-btn" type="button" data-md-fmt="code" title="行内代码">`c`</button>
+              <button class="mini-btn" type="button" data-md-fmt="list" title="无序列表">• 列表</button>
+              <button class="mini-btn" type="button" data-md-fmt="task" title="任务清单">☐ 待办</button>
+              <button class="mini-btn" type="button" data-md-fmt="quote" title="引用">❝</button>
+              <button class="mini-btn" type="button" data-md-fmt="codeblock" title="代码块">{ }</button>
+              <button class="mini-btn" type="button" data-md-fmt="link" title="插入链接">🔗</button>
+            </div>
+          </div>
+
           <textarea
             id="note-modal-textarea"
             class="note-modal-textarea"
-            placeholder="输入你的阅读思考、摘录点评或备忘（支持 Cmd/Ctrl+Enter 保存）..."
+            placeholder="支持 Markdown（**加粗**、`代码`、- 列表、- [ ] 待办、> 引用）… 按 Cmd/Ctrl+Enter 保存"
           ></textarea>
+          <div id="note-modal-preview" class="note-modal-preview md-content" hidden></div>
+
+          <div class="md-link-box">
+            <div class="md-link-header">
+              <span class="md-link-label">🔗 关联工作区 MD 页面</span>
+              <div class="toolbar-group">
+                <button id="btn-copy-md-excerpt" class="mini-btn" type="button" title="复制带来源页码的 Markdown 引用块">
+                  复制 MD 引用
+                </button>
+                <button id="btn-toggle-md-picker" class="mini-btn" type="button">选择 MD ▾</button>
+              </div>
+            </div>
+
+            <div id="md-linked-chip-row" class="md-linked-chip-row" hidden>
+              <span id="md-linked-chip-text" class="md-linked-chip-text"></span>
+              <div class="toolbar-group">
+                <button id="btn-open-linked-md" class="mini-btn" type="button">打开 MD</button>
+                <button id="btn-clear-linked-md" class="mini-btn danger" type="button">取消关联</button>
+              </div>
+            </div>
+
+            <div id="md-picker-panel" class="md-picker-panel" hidden>
+              <div class="md-picker-search-row">
+                <input
+                  id="input-md-path"
+                  class="drawer-filter-input"
+                  type="text"
+                  placeholder="筛选已有 .md 文件，或输入新路径如 notes/reading.md"
+                  autocomplete="off"
+                />
+                <button id="btn-refresh-md-list" class="mini-btn" type="button" title="刷新工作区 .md 列表">↻</button>
+              </div>
+              <div id="md-file-list" class="md-file-list"></div>
+              <div class="md-picker-heading-row">
+                <label class="md-sub-label" for="select-md-heading">写入位置：</label>
+                <select id="select-md-heading" class="zoom-select md-heading-select">
+                  <option value="">文件末尾</option>
+                </select>
+              </div>
+              <div class="md-picker-checks">
+                <label class="md-check-label">
+                  <input id="chk-append-md" type="checkbox" />
+                  <span>保存时同步摘录写入该 MD 文件</span>
+                </label>
+                <label class="md-check-label">
+                  <input id="chk-open-md-after" type="checkbox" />
+                  <span>保存后立即打开该 MD</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
           <div class="note-modal-footer">
             <button id="btn-modal-delete" class="mini-btn danger" type="button">删除此批注</button>
             <div class="toolbar-group">

@@ -30,6 +30,14 @@ declare module 'node:fs/promises' {
   export function stat(path: string | URL): Promise<Stats>
   export function readFile(path: string | URL): Promise<Uint8Array>
   export function readFile(path: string | URL, encoding: 'utf8'): Promise<string>
+  export function writeFile(path: string | URL, data: string | Uint8Array, encoding?: 'utf8'): Promise<void>
+  export function mkdir(path: string | URL, options?: { recursive?: boolean }): Promise<string | undefined>
+  export function mkdtemp(prefix: string): Promise<string>
+  export function rm(path: string | URL, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+}
+
+declare module 'node:os' {
+  export function tmpdir(): string
 }
 
 declare module 'node:path' {
@@ -37,6 +45,7 @@ declare module 'node:path' {
   export function join(...paths: string[]): string
   export function relative(from: string, to: string): string
   export function basename(path: string, ext?: string): string
+  export function dirname(path: string): string
   export function extname(path: string): string
   export function resolve(...paths: string[]): string
 }

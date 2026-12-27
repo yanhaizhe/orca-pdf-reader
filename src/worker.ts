@@ -2,9 +2,10 @@
 // serves custom editor & sidebar panel RPCs, handles palette commands, and updates the status bar.
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { readdir, stat } from 'node:fs/promises'
-import { basename, extname, join, relative, sep } from 'node:path'
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { extractMarkdownHeadings, insertMarkdownSnippet } from './md-utils'
 import type {
   LibrarySnapshot,
   ResolveDocumentInput,
@@ -26,13 +27,17 @@ import {
   type DocSummary,
   type LibraryIndex,
   type ReadingTheme,
+  type WorkspaceMdFile,
   type WorkspacePdfFile,
   type ZoomMode
 } from './types'
 
 const MAX_PDF_SCAN_BYTES = 64 * 1024 * 1024
+const MAX_MD_READ_BYTES = 512 * 1024
 const MAX_SCAN_DEPTH = 6
 const MAX_SCANNED_PDFS = 150
+const MAX_SCANNED_MDS = 300
+const MD_SCAN_TTL_MS = 15_000
 const SKIPPED_SCAN_DIRS = new Set([
   'node_modules',
   '.git',
@@ -209,6 +214,77 @@ async function scanDirectoryForPdfs(
   return results
 }
 
+function resolveSafeMdPath(rootPath: string, rawRelativePath: string): { absPath: string; relPath: string } | null {
+  const cleaned = rawRelativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+  if (!cleaned || cleaned.includes('\0')) {
+    return null
+  }
+  const withExt = /\.md$/i.test(cleaned) ? cleaned : `${cleaned}.md`
+  const resolvedRoot = resolve(rootPath)
+  const absPath = resolve(resolvedRoot, withExt)
+  const rel = relative(resolvedRoot, absPath)
+  if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`) || absPath === resolvedRoot) {
+    return null
+  }
+  return { absPath, relPath: rel.split(sep).join('/') }
+}
+
+async function scanDirectoryForMdFiles(
+  rootPath: string,
+  workspaceId: string,
+  workspaceName: string
+): Promise<WorkspaceMdFile[]> {
+  const results: WorkspaceMdFile[] = []
+
+  async function walk(currentDir: string, depth: number): Promise<void> {
+    if (depth > MAX_SCAN_DEPTH || results.length >= MAX_SCANNED_MDS) {
+      return
+    }
+    let entries
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (results.length >= MAX_SCANNED_MDS) {
+        return
+      }
+      if (entry.name.startsWith('.')) {
+        continue
+      }
+      const fullPath = join(currentDir, entry.name)
+      if (entry.isDirectory()) {
+        if (!SKIPPED_SCAN_DIRS.has(entry.name)) {
+          await walk(fullPath, depth + 1)
+        }
+      } else if (entry.isFile() && extname(entry.name).toLowerCase() === '.md') {
+        try {
+          const info = await stat(fullPath)
+          if (!info.isFile()) {
+            continue
+          }
+          const relPath = relative(rootPath, fullPath).split(sep).join('/')
+          results.push({
+            workspaceId,
+            workspaceName,
+            relativePath: relPath,
+            fileName: entry.name,
+            sizeBytes: info.size,
+            mtimeMs: info.mtimeMs
+          })
+        } catch {
+          // Skip unreadable files quietly.
+        }
+      }
+    }
+  }
+
+  await walk(rootPath, 0)
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relativePath.localeCompare(b.relativePath))
+  return results
+}
+
 function defaultZoomFromSetting(settingValue: unknown): { zoomMode: ZoomMode; zoomScale: number } {
   if (settingValue === 'fit-page') {
     return { zoomMode: 'fit-page', zoomScale: 1 }
@@ -232,6 +308,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cachedWorkspaceId: string | null = null
   let cachedWorkspaceName: string | null = null
   let hasScannedWorkspace = false
+
+  // Lazy Markdown file list cache: only populated on demand when linking annotations to .md files.
+  let cachedWorkspaceMdFiles: WorkspaceMdFile[] = []
+  let cachedMdWorkspaceId: string | null = null
+  let cachedMdWorkspaceName: string | null = null
+  let cachedMdScannedAt = 0
 
   function serialize<T>(fn: () => Promise<T>): Promise<T> {
     const next = mutationChain.then(fn, fn)
@@ -898,6 +980,197 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  async function resolveWorkspaceFsPath(
+    requestedWorkspaceId?: string
+  ): Promise<{ workspaceId: string | null; workspaceName: string | null; wsPath: string | null }> {
+    let targetId = requestedWorkspaceId ?? null
+    let targetName: string | null = null
+
+    if (!targetId) {
+      try {
+        const ctx = await orca.host.call('workspace.readContext')
+        targetId = ctx?.workspaceId ?? null
+        targetName = ctx?.displayName ?? null
+      } catch {
+        return { workspaceId: null, workspaceName: null, wsPath: null }
+      }
+    }
+    if (!targetId) {
+      return { workspaceId: null, workspaceName: null, wsPath: null }
+    }
+
+    try {
+      const list = await orca.host.call('workspace.list')
+      const row = list.workspaces.find((w) => w.id === targetId)
+      if (!row || !row.path || isRemoteOrUnsupportedPath(row.hostId, row.path)) {
+        return { workspaceId: targetId, workspaceName: row?.name ?? targetName, wsPath: null }
+      }
+      return {
+        workspaceId: targetId,
+        workspaceName: row.name || targetName || basename(row.path),
+        wsPath: row.path
+      }
+    } catch {
+      return { workspaceId: targetId, workspaceName: targetName, wsPath: null }
+    }
+  }
+
+  // RPC 10: Lazily list Markdown files in focused workspace (never runs on startup or PDF scroll)
+  registerHandler('pdf.listWorkspaceMdFiles', async (input) => {
+    const resolved = await resolveWorkspaceFsPath()
+    if (!resolved.workspaceId || !resolved.wsPath) {
+      return {
+        workspaceId: resolved.workspaceId,
+        workspaceName: resolved.workspaceName,
+        files: []
+      }
+    }
+    const fresh =
+      !input?.rescan &&
+      cachedMdWorkspaceId === resolved.workspaceId &&
+      Date.now() - cachedMdScannedAt < MD_SCAN_TTL_MS
+    if (fresh) {
+      return {
+        workspaceId: cachedMdWorkspaceId,
+        workspaceName: cachedMdWorkspaceName,
+        files: cachedWorkspaceMdFiles
+      }
+    }
+    const files = await scanDirectoryForMdFiles(
+      resolved.wsPath,
+      resolved.workspaceId,
+      resolved.workspaceName ?? basename(resolved.wsPath)
+    )
+    cachedMdWorkspaceId = resolved.workspaceId
+    cachedMdWorkspaceName = resolved.workspaceName
+    cachedWorkspaceMdFiles = files
+    cachedMdScannedAt = Date.now()
+    return {
+      workspaceId: resolved.workspaceId,
+      workspaceName: resolved.workspaceName,
+      files
+    }
+  })
+
+  // RPC 11: Read ATX headings (# .. ######) from a single selected workspace .md file
+  registerHandler('pdf.readMdHeadings', async ({ workspaceId, relativePath }) => {
+    const resolved = await resolveWorkspaceFsPath(workspaceId)
+    if (!resolved.wsPath) {
+      return { headings: [] }
+    }
+    const safe = resolveSafeMdPath(resolved.wsPath, relativePath)
+    if (!safe) {
+      return { headings: [] }
+    }
+    try {
+      const info = await stat(safe.absPath)
+      if (!info.isFile() || info.size > MAX_MD_READ_BYTES) {
+        return { headings: [] }
+      }
+      const text = await readFile(safe.absPath, 'utf8')
+      return { headings: extractMarkdownHeadings(text) }
+    } catch {
+      return { headings: [] }
+    }
+  })
+
+  // RPC 12: Append or insert a PDF excerpt under a heading in a workspace .md file
+  registerHandler(
+    'pdf.appendToMd',
+    async ({ workspaceId, relativePath, heading, createIfMissing, content }) => {
+      const resolved = await resolveWorkspaceFsPath(workspaceId)
+      if (!resolved.workspaceId || !resolved.wsPath) {
+        return {
+          written: false,
+          relativePath,
+          reason: '当前工作区路径不可写（仅支持本地工作区）。'
+        }
+      }
+      const safe = resolveSafeMdPath(resolved.wsPath, relativePath)
+      if (!safe) {
+        return {
+          written: false,
+          relativePath,
+          reason: '无效的 Markdown 路径（必须位于当前工作区内）。'
+        }
+      }
+
+      return serialize(async () => {
+        let existing = ''
+        let fileExists = false
+        try {
+          const info = await stat(safe.absPath)
+          if (info.isFile()) {
+            fileExists = true
+            if (info.size > MAX_MD_READ_BYTES * 4) {
+              return {
+                written: false,
+                relativePath: safe.relPath,
+                workspaceId: resolved.workspaceId ?? undefined,
+                reason: '目标 Markdown 文件过大（超过 2MB），已跳过自动写入。'
+              }
+            }
+            existing = await readFile(safe.absPath, 'utf8')
+          }
+        } catch {
+          fileExists = false
+        }
+
+        if (!fileExists && !createIfMissing) {
+          return {
+            written: false,
+            relativePath: safe.relPath,
+            workspaceId: resolved.workspaceId ?? undefined,
+            reason: `文件不存在：${safe.relPath}`
+          }
+        }
+
+        if (!fileExists) {
+          await mkdir(dirname(safe.absPath), { recursive: true })
+          const defaultTitle = basename(safe.relPath, extname(safe.relPath))
+          existing = `# ${defaultTitle}\n`
+        }
+
+        const nextContent = insertMarkdownSnippet(existing, content, heading)
+        await writeFile(safe.absPath, nextContent, 'utf8')
+        // Invalidate MD file cache if we created a new file so it appears immediately next time.
+        if (!fileExists) {
+          cachedMdScannedAt = 0
+        }
+        return {
+          written: true,
+          relativePath: safe.relPath,
+          workspaceId: resolved.workspaceId ?? undefined
+        }
+      })
+    }
+  )
+
+  // RPC 13: Open a workspace .md file in an Orca editor tab
+  registerHandler('pdf.openMdFile', async ({ workspaceId, relativePath }) => {
+    const resolved = await resolveWorkspaceFsPath(workspaceId)
+    const targetWorkspaceId = resolved.workspaceId ?? cachedWorkspaceId
+    const safePath = resolved.wsPath
+      ? resolveSafeMdPath(resolved.wsPath, relativePath)?.relPath
+      : relativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+
+    if (!targetWorkspaceId || !safePath) {
+      return { opened: false, reason: '未找到目标 Markdown 文件或所属工作区。' }
+    }
+    try {
+      await orca.host.call('editor.open', {
+        workspaceId: targetWorkspaceId,
+        path: safePath
+      })
+      return { opened: true }
+    } catch (err) {
+      return {
+        opened: false,
+        reason: err instanceof Error ? err.message : '无法打开该 Markdown 文件'
+      }
+    }
+  })
+
   // Command 1: Resume last-read PDF
   orca.commands.register('pdfReader.resumeLast', async () => {
     const ws = await refreshWorkspaceScan(false)
@@ -967,6 +1240,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Event: Focused workspace changed
   orca.events.on('workspace.changed', async () => {
+    cachedMdWorkspaceId = null
+    cachedMdWorkspaceName = null
+    cachedWorkspaceMdFiles = []
+    cachedMdScannedAt = 0
     await refreshWorkspaceScan(true).catch(() => undefined)
     const index = await readIndex()
     await refreshStatusBar(index)

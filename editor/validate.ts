@@ -2,6 +2,7 @@
 import {
   ANNOTATION_COLORS,
   type AnnotationColor,
+  type MdLinkRef,
   type NormalizedPoint,
   type NormalizedRect,
   type PdfAnnotation,
@@ -45,6 +46,31 @@ function sanitizePoint(raw: unknown): NormalizedPoint | null {
   return { x: clamp(p.x, 0, 1), y: clamp(p.y, 0, 1) }
 }
 
+function sanitizeMdLink(raw: unknown): MdLinkRef | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined
+  }
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.relativePath !== 'string') {
+    return undefined
+  }
+  const rel = obj.relativePath.trim().replace(/\\/g, '/')
+  if (!rel || rel.startsWith('/') || rel.includes('..') || !/\.md$/i.test(rel)) {
+    return undefined
+  }
+  const result: MdLinkRef = { relativePath: rel.slice(0, 300) }
+  if (typeof obj.workspaceId === 'string' && obj.workspaceId.trim()) {
+    result.workspaceId = obj.workspaceId.trim().slice(0, 128)
+  }
+  if (typeof obj.heading === 'string' && obj.heading.trim()) {
+    result.heading = obj.heading.trim().slice(0, 200)
+  }
+  if (isFiniteNumber(obj.syncedAt)) {
+    result.syncedAt = obj.syncedAt
+  }
+  return result
+}
+
 export function sanitizeAnnotation(raw: unknown, maxPages: number): PdfAnnotation | null {
   if (!raw || typeof raw !== 'object') {
     return null
@@ -62,11 +88,13 @@ export function sanitizeAnnotation(raw: unknown, maxPages: number): PdfAnnotatio
   }
 
   const now = Date.now()
+  const linkedMd = sanitizeMdLink(obj.linkedMd)
   const base = {
     id: obj.id.trim().slice(0, 128),
     page,
     color: sanitizeColor(obj.color),
     comment: typeof obj.comment === 'string' ? obj.comment : '',
+    ...(linkedMd ? { linkedMd } : {}),
     createdAt: isFiniteNumber(obj.createdAt) ? obj.createdAt : now,
     updatedAt: isFiniteNumber(obj.updatedAt) ? obj.updatedAt : now
   }

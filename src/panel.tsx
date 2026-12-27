@@ -12,6 +12,7 @@ import {
   Heading,
   IconButton,
   Input,
+  Markdown,
   on,
   plugin,
   Progress,
@@ -28,6 +29,7 @@ import {
   ui,
   type PanelContext
 } from 'orca'
+import { hasMarkdownSyntax } from './md-utils'
 import type { LibrarySnapshot } from './protocol'
 import {
   ANNOTATION_COLORS,
@@ -38,6 +40,7 @@ import {
   formatReadingDuration,
   type AnnotationSummaryItem,
   type DocSummary,
+  type MdLinkRef,
   type WorkspacePdfFile
 } from './types'
 
@@ -99,6 +102,20 @@ async function openDocInEditor(params: {
 }): Promise<void> {
   set(bannerAtom, null)
   const res = await plugin.request('pdf.openDocument', cleanJson(params))
+  if (!res.opened && res.reason) {
+    set(bannerAtom, { tone: 'warning', message: res.reason })
+  }
+}
+
+async function openMdInEditor(link: MdLinkRef): Promise<void> {
+  set(bannerAtom, null)
+  const res = await plugin.request(
+    'pdf.openMdFile',
+    cleanJson({
+      ...(link.workspaceId ? { workspaceId: link.workspaceId } : {}),
+      relativePath: link.relativePath
+    })
+  )
   if (!res.opened && res.reason) {
     set(bannerAtom, { tone: 'warning', message: res.reason })
   }
@@ -515,7 +532,29 @@ function renderAnnotationRow(item: AnnotationSummaryItem) {
           <Text size="xs">“{quote}”</Text>
         </Box>
       ) : null}
-      {annotation.comment.trim() ? <Text size="sm">{annotation.comment.trim()}</Text> : null}
+      {annotation.comment.trim() ? (
+        ui.has('Markdown') && hasMarkdownSyntax(annotation.comment) ? (
+          <Markdown content={annotation.comment.trim()} />
+        ) : (
+          <Text size="sm">{annotation.comment.trim()}</Text>
+        )
+      ) : null}
+      {annotation.linkedMd?.relativePath ? (
+        <Row justify="between" align="center" wrap>
+          <Badge tone="success">
+            {annotation.linkedMd.relativePath}
+            {annotation.linkedMd.heading ? ` · ${annotation.linkedMd.heading}` : ''}
+          </Badge>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="link"
+            onPress={() => void openMdInEditor(annotation.linkedMd!)}
+          >
+            打开 MD
+          </Button>
+        </Row>
+      ) : null}
       <Row justify="end">
         <Button
           size="xs"
@@ -534,6 +573,97 @@ function renderAnnotationRow(item: AnnotationSummaryItem) {
           跳转定位
         </Button>
       </Row>
+    </Box>
+  )
+}
+
+function renderLinkedMdGroupCard(
+  mdPath: string,
+  items: AnnotationSummaryItem[]
+) {
+  const firstLink = items[0]?.annotation.linkedMd
+  return (
+    <Box
+      key={mdPath}
+      direction="column"
+      gap="xs"
+      padding="sm"
+      border
+      radius="md"
+      background="card"
+    >
+      <Row justify="between" align="center">
+        <Text size="sm" weight="semibold" truncate>
+          {mdPath}
+        </Text>
+        <Badge tone="success">{items.length} 条摘录</Badge>
+      </Row>
+      {firstLink ? (
+        <Row justify="end">
+          <Button
+            size="xs"
+            variant="outline"
+            icon="file-text"
+            onPress={() => void openMdInEditor(firstLink)}
+          >
+            打开 MD 页面
+          </Button>
+        </Row>
+      ) : null}
+      <Separator />
+      <Stack gap="xs">
+        {items.map((item) => {
+          const { annotation } = item
+          const quote =
+            annotation.kind === 'highlight' ||
+            annotation.kind === 'underline' ||
+            annotation.kind === 'strikethrough'
+              ? annotation.quote.trim()
+              : ''
+          return (
+            <Box
+              key={`${item.docId}:${annotation.id}`}
+              direction="column"
+              gap="xs"
+              padding="xs"
+              background="muted"
+              radius="sm"
+            >
+              <Row justify="between" align="center">
+                <Text size="xs" weight="medium" truncate>
+                  {item.docTitle} · 第 {annotation.page} 页
+                </Text>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="next"
+                  onPress={() =>
+                    void openDocInEditor({
+                      docId: item.docId,
+                      workspaceId: item.workspaceId,
+                      relativePath: item.relativePath,
+                      page: annotation.page,
+                      annotationId: annotation.id
+                    })
+                  }
+                >
+                  回到 PDF
+                </Button>
+              </Row>
+              {quote ? (
+                <Text size="xs" muted truncate>
+                  “{quote}”
+                </Text>
+              ) : null}
+              {annotation.comment.trim() ? (
+                <Text size="xs" truncate>
+                  {annotation.comment.trim()}
+                </Text>
+              ) : null}
+            </Box>
+          )
+        })}
+      </Stack>
     </Box>
   )
 }
@@ -574,11 +704,23 @@ export default function PdfLibraryPanel() {
           item.annotation.kind === 'strikethrough'
             ? item.annotation.quote
             : ''
-        return `${item.docTitle} ${quote} ${item.annotation.comment}`
+        return `${item.docTitle} ${quote} ${item.annotation.comment} ${item.annotation.linkedMd?.relativePath ?? ''}`
           .toLowerCase()
           .includes(query)
       })
     : snap.recentAnnotations
+
+  const linkedMdGroups = new Map<string, AnnotationSummaryItem[]>()
+  for (const item of filteredAnnotations) {
+    const mdPath = item.annotation.linkedMd?.relativePath
+    if (!mdPath) {
+      continue
+    }
+    const list = linkedMdGroups.get(mdPath) ?? []
+    list.push(item)
+    linkedMdGroups.set(mdPath, list)
+  }
+  const linkedMdEntries = [...linkedMdGroups.entries()]
 
   return (
     <Stack gap="md">
@@ -694,10 +836,28 @@ export default function PdfLibraryPanel() {
               <EmptyState
                 icon="file-text"
                 title={query ? '未找到匹配的批注' : '暂无批注摘录'}
-                description="阅读 PDF 时划选文字即可高亮，或使用便签、框选与画笔工具记录思考。"
+                description="阅读 PDF 时划选文字即可高亮，或使用便签、框选与画笔工具记录 Markdown 批注。"
               />
             ) : (
               filteredAnnotations.map((item) => renderAnnotationRow(item))
+            )}
+          </Stack>
+        </Tab>
+
+        <Tab
+          value="links"
+          label={`MD 关联 (${linkedMdEntries.length})`}
+          icon="link"
+        >
+          <Stack gap="sm">
+            {linkedMdEntries.length === 0 ? (
+              <EmptyState
+                icon="link"
+                title={query ? '未找到匹配的 MD 关联' : '暂无关联的 Markdown 页面'}
+                description="在 PDF 中划选语句点击「🔗 关联 MD」，即可把原文摘录绑定到工作区 .md 笔记并实现双向跳转。"
+              />
+            ) : (
+              linkedMdEntries.map(([mdPath, items]) => renderLinkedMdGroupCard(mdPath, items))
             )}
           </Stack>
         </Tab>

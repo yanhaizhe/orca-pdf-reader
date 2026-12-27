@@ -791,6 +791,17 @@ textarea {
   border: 1.5px solid #fff;
 }
 
+.annot-has-link-dot {
+  position: absolute;
+  top: -5px;
+  right: 7px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #10b981;
+  border: 1.5px solid #fff;
+}
+
 .annot-flash {
   animation: annotPulse 1.3s ease-out 2;
 }
@@ -866,7 +877,9 @@ textarea {
 }
 
 .note-modal {
-  width: min(420px, calc(100vw - 32px));
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
   background: var(--pdf-card);
   border: 1px solid var(--pdf-border);
   border-radius: calc(var(--pdf-radius) + 4px);
@@ -898,13 +911,297 @@ textarea {
 
 .note-modal-textarea {
   width: 100%;
-  min-height: 92px;
+  min-height: 100px;
   resize: vertical;
   padding: 8px 10px;
   border: 1px solid var(--pdf-border);
   border-radius: var(--pdf-radius);
   background: var(--pdf-bg);
   line-height: 1.5;
+}
+
+.note-modal-textarea[hidden] {
+  display: none;
+}
+
+.note-modal-preview {
+  min-height: 100px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--pdf-border);
+  border-radius: var(--pdf-radius);
+  background: var(--pdf-bg);
+}
+
+.note-modal-preview[hidden] {
+  display: none;
+}
+
+/* Markdown editor bar & rendered content */
+.md-editor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.md-mode-tabs,
+.md-format-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.mini-btn.active {
+  background: color-mix(in srgb, var(--pdf-primary) 22%, var(--pdf-accent));
+  border-color: color-mix(in srgb, var(--pdf-primary) 60%, var(--pdf-border));
+  font-weight: 600;
+}
+
+.md-content {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--pdf-fg);
+  word-break: break-word;
+}
+
+.md-content .md-p {
+  margin: 0 0 5px;
+  white-space: pre-wrap;
+}
+
+.md-content .md-p:last-child,
+.md-content .md-list:last-child,
+.md-content .md-pre:last-child,
+.md-content .md-quote:last-child {
+  margin-bottom: 0;
+}
+
+.md-content .md-h {
+  margin: 4px 0 4px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.md-content .md-h1 {
+  font-size: 14px;
+}
+
+.md-content .md-h2 {
+  font-size: 13px;
+}
+
+.md-content .md-h3,
+.md-content .md-h4 {
+  font-size: 12px;
+}
+
+.md-content .md-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--pdf-muted);
+}
+
+.md-content .md-pre {
+  margin: 4px 0 6px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--pdf-muted);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.md-content .md-quote {
+  margin: 4px 0 6px;
+  padding: 2px 8px;
+  border-left: 2.5px solid var(--pdf-primary);
+  color: var(--pdf-muted-fg);
+}
+
+.md-content .md-list {
+  margin: 2px 0 6px;
+  padding-left: 16px;
+}
+
+.md-content .md-task-item {
+  list-style: none;
+  margin-left: -14px;
+}
+
+.md-content .md-checkbox.checked {
+  color: #10b981;
+}
+
+.md-content .md-link {
+  color: var(--pdf-primary);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* Linked Markdown file section */
+.md-link-box {
+  border: 1px solid var(--pdf-border);
+  border-radius: var(--pdf-radius);
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--pdf-muted) 45%, var(--pdf-card));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.md-link-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.md-link-label {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.md-linked-chip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, #10b981 12%, var(--pdf-bg));
+  border: 1px solid rgba(16, 185, 129, 0.32);
+}
+
+.md-linked-chip-row[hidden] {
+  display: none;
+}
+
+.md-linked-chip-text {
+  font-size: 11px;
+  color: var(--pdf-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-picker-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.md-picker-panel[hidden] {
+  display: none;
+}
+
+.md-picker-search-row,
+.md-picker-heading-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.md-sub-label {
+  font-size: 11px;
+  color: var(--pdf-muted-fg);
+  flex-shrink: 0;
+}
+
+.md-heading-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.md-file-list {
+  max-height: 118px;
+  overflow-y: auto;
+  border: 1px solid var(--pdf-border);
+  border-radius: 4px;
+  background: var(--pdf-bg);
+  display: flex;
+  flex-direction: column;
+}
+
+.md-file-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--pdf-border) 45%, transparent);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.md-file-option:last-child {
+  border-bottom: 0;
+}
+
+.md-file-option:hover,
+.md-file-option.selected {
+  background: color-mix(in srgb, var(--pdf-primary) 16%, var(--pdf-accent));
+}
+
+.md-file-option-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-file-option-tag {
+  font-size: 10px;
+  color: var(--pdf-muted-fg);
+  flex-shrink: 0;
+}
+
+.md-picker-checks {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.md-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--pdf-fg);
+  cursor: pointer;
+  user-select: none;
+}
+
+.annot-md-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  background: rgba(16, 185, 129, 0.12);
+  color: var(--pdf-fg);
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.annot-md-chip:hover {
+  background: rgba(16, 185, 129, 0.24);
 }
 
 .note-modal-footer {

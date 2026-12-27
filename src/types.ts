@@ -29,11 +29,34 @@ export interface NormalizedPoint {
   y: number
 }
 
+export interface MdLinkRef {
+  workspaceId?: string
+  relativePath: string
+  heading?: string
+  syncedAt?: number
+}
+
+export interface WorkspaceMdFile {
+  workspaceId: string
+  workspaceName: string
+  relativePath: string
+  fileName: string
+  sizeBytes: number
+  mtimeMs: number
+}
+
+export interface MdHeadingItem {
+  level: number
+  text: string
+  line: number
+}
+
 export interface BaseAnnotation {
   id: string
   page: number
   color: AnnotationColor
   comment: string
+  linkedMd?: MdLinkRef
   createdAt: number
   updatedAt: number
 }
@@ -378,6 +401,10 @@ export function exportAnnotationsToMarkdown(
       lines.push(
         `- **[${kindName} · ${colorName}]** ${ann.comment.trim() || '（无文字备注）'}`
       )
+    }
+    if (ann.linkedMd?.relativePath) {
+      const headingPart = ann.linkedMd.heading ? ` (§ ${ann.linkedMd.heading})` : ''
+      lines.push(`  - 🔗 关联笔记：\`${ann.linkedMd.relativePath}\`${headingPart}`)
     }
     lines.push('')
   }

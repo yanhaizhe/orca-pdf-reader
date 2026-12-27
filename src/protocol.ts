@@ -4,10 +4,12 @@ import type {
   DocAnnotationsData,
   DocSummary,
   LibraryIndex,
+  MdHeadingItem,
   PdfAnnotation,
   PdfBookmark,
   PendingJump,
   ReadingTheme,
+  WorkspaceMdFile,
   WorkspacePdfFile,
   ZoomMode
 } from './types'
@@ -110,6 +112,41 @@ declare module 'orca' {
     'pdf.exportMarkdown': {
       input: { docId?: string }
       output: { markdown: string; suggestedName: string }
+    }
+    /** Editor: lazily list Markdown (.md) files in the focused workspace for linking. */
+    'pdf.listWorkspaceMdFiles': {
+      input: { rescan?: boolean } | undefined
+      output: {
+        workspaceId: string | null
+        workspaceName: string | null
+        files: WorkspaceMdFile[]
+      }
+    }
+    /** Editor: read Markdown headings (# .. ###) from one selected .md file. */
+    'pdf.readMdHeadings': {
+      input: { workspaceId?: string; relativePath: string }
+      output: { headings: MdHeadingItem[] }
+    }
+    /** Editor: append or insert a PDF excerpt/note under a heading in a workspace .md file. */
+    'pdf.appendToMd': {
+      input: {
+        workspaceId?: string
+        relativePath: string
+        heading?: string
+        createIfMissing?: boolean
+        content: string
+      }
+      output: {
+        written: boolean
+        relativePath: string
+        workspaceId?: string
+        reason?: string
+      }
+    }
+    /** Editor / Panel: open a workspace .md file in an Orca editor tab. */
+    'pdf.openMdFile': {
+      input: { workspaceId?: string; relativePath: string }
+      output: { opened: boolean; reason?: string }
     }
   }
 

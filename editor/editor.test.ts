@@ -12,6 +12,12 @@ import {
   PDFNumber,
   PDFString
 } from '../vendor/pdflib/pdf-lib.mjs'
+import {
+  extractMarkdownHeadings,
+  formatAnnotationExcerptForMd,
+  hasMarkdownSyntax,
+  insertMarkdownSnippet
+} from '../src/md-utils'
 import type { PdfAnnotation } from '../src/types'
 import {
   computeWheelZoomScale,
@@ -515,4 +521,88 @@ test('matches phrases spanning multiple PDF.js TextItems and validates imported 
   assert.equal(imported.annotations[0].color, 'yellow')
   assert.equal(imported.bookmarks.length, 1)
   assert.equal(imported.skipped, 3)
+})
+
+test('parses Markdown headings, inserts snippets under target sections, and validates linkedMd safely', () => {
+  assert.equal(hasMarkdownSyntax('普通纯文本备注'), false)
+  assert.equal(hasMarkdownSyntax('包含 **加粗** 和 `code`'), true)
+  assert.equal(hasMarkdownSyntax('- [ ] 待办任务'), true)
+
+  const sampleMd = [
+    '# Reading Notes',
+    '',
+    '## Architecture',
+    'Existing note.',
+    '```md',
+    '## Not a real heading inside fence',
+    '```',
+    '',
+    '## Experiments',
+    'Results here.'
+  ].join('\n')
+
+  const headings = extractMarkdownHeadings(sampleMd)
+  assert.deepEqual(
+    headings.map((h) => `${h.level}:${h.text}`),
+    ['1:Reading Notes', '2:Architecture', '2:Experiments']
+  )
+
+  const updated = insertMarkdownSnippet(sampleMd, '> Key quote\n\nMy thought', 'Architecture')
+  const archIdx = updated.indexOf('## Architecture')
+  const quoteIdx = updated.indexOf('> Key quote')
+  const expIdx = updated.indexOf('## Experiments')
+  assert.ok(archIdx < quoteIdx && quoteIdx < expIdx, 'Snippet must be inserted under Architecture before Experiments')
+
+  const excerpt = formatAnnotationExcerptForMd(
+    {
+      docId: 'sha_demo',
+      title: 'Attention',
+      relativePath: 'papers/attention.pdf'
+    },
+    {
+      id: 'hl_9',
+      kind: 'highlight',
+      page: 4,
+      color: 'yellow',
+      rects: [{ x: 0.1, y: 0.2, w: 0.5, h: 0.03 }],
+      quote: 'Self-attention connects all positions.',
+      comment: '**关键结论**：常数路径长度',
+      createdAt: 1,
+      updatedAt: 1
+    }
+  )
+  assert.ok(excerpt.includes('> Self-attention connects all positions.'))
+  assert.ok(excerpt.includes('第 4 页'))
+  assert.ok(excerpt.includes('**关键结论**'))
+  assert.ok(excerpt.includes('<!-- orca-pdf:sha_demo:p4:hl_9 -->'))
+
+  // linkedMd path traversal must be stripped while valid relativePath is preserved
+  const imported = parseImportedAnnotationsJson(
+    JSON.stringify({
+      annotations: [
+        {
+          id: 'safe_link',
+          kind: 'note',
+          page: 1,
+          color: 'blue',
+          point: { x: 0.2, y: 0.3 },
+          comment: 'ok',
+          linkedMd: { relativePath: 'notes/paper.md', heading: 'Architecture' }
+        },
+        {
+          id: 'unsafe_link',
+          kind: 'note',
+          page: 1,
+          color: 'blue',
+          point: { x: 0.2, y: 0.3 },
+          comment: 'ok',
+          linkedMd: { relativePath: '../secret.md' }
+        }
+      ]
+    }),
+    5
+  )
+  assert.equal(imported.annotations[0].linkedMd?.relativePath, 'notes/paper.md')
+  assert.equal(imported.annotations[0].linkedMd?.heading, 'Architecture')
+  assert.equal(imported.annotations[1].linkedMd, undefined)
 })

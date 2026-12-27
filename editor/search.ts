@@ -16,14 +16,19 @@ export interface IndexedTextSegment {
 
 export interface PageTextIndex {
   page: number
+  displayText: string
   fullTextLower: string
   segments: IndexedTextSegment[]
 }
 
 export interface SearchMatch {
   page: number
+  start: number
+  end: number
   rects: NormalizedRect[]
 }
+
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
 
 function isWordChar(ch: string): boolean {
   return /[A-Za-z0-9_]/.test(ch)
@@ -39,6 +44,7 @@ export function buildPageTextIndex(
   const segments: IndexedTextSegment[] = []
   let cursor = 0
   let prevLastChar = ''
+  let lineBreak = false
   let prevBottom = -1
   let prevRight = -1
 
@@ -46,10 +52,12 @@ export function buildPageTextIndex(
   const vpH = Math.max(1, viewport.height)
 
   for (const item of textContent.items) {
-    if (!('str' in item) || !item.str) {
+    if (!('str' in item)) continue
+    if (!item.str) {
+      if (item.hasEOL) lineBreak = true
       continue
     }
-    const rawStr = item.str
+    const rawStr = item.str.replace(/\s+/g, ' ')
     const tx = item.transform[4]
     const ty = item.transform[5]
     const fontH = Math.max(
@@ -65,22 +73,25 @@ export function buildPageTextIndex(
     const boxW = Math.max(4, Math.abs(vx2 - vx1))
     const boxH = Math.max(6, Math.abs(vy2 - vy1))
 
-    // Insert a synthetic space when transitioning across lines or large word gaps between ASCII words.
-    if (cursor > 0 && prevLastChar && !/\s/.test(prevLastChar) && !/^\s/.test(rawStr)) {
-      const sameLine = Math.abs(boxTop + boxH - prevBottom) <= Math.max(6, boxH * 0.65)
-      const gap = boxLeft - prevRight
-      const needsSpace =
-        (!sameLine && isWordChar(prevLastChar) && isWordChar(rawStr[0])) ||
-        (sameLine && gap > Math.max(2.5, boxH * 0.18) && isWordChar(prevLastChar) && isWordChar(rawStr[0]))
-      if (needsSpace) {
+    const wraps = lineBreak || Math.abs(boxTop + boxH - prevBottom) > Math.max(6, boxH * 0.65)
+    if (cursor > 0 && !/\s/.test(prevLastChar) && !/^\s/.test(rawStr)) {
+      const last = parts[parts.length - 1]
+      if (wraps && /[a-z][-\u00ad]$/i.test(last) && /^[a-z]/i.test(rawStr)) {
+        // Keep the original segment width for accurate highlighting across the break.
+        parts[parts.length - 1] = last.slice(0, -1)
+        segments[segments.length - 1].end = --cursor
+      } else if ((wraps && !(CJK.test(prevLastChar) && CJK.test(rawStr[0]))) ||
+                 (boxLeft - prevRight > Math.max(2.5, boxH * 0.18) &&
+                   isWordChar(prevLastChar) && isWordChar(rawStr[0]))) {
         parts.push(' ')
         cursor += 1
       }
     }
+    lineBreak = item.hasEOL
 
     const start = cursor
     const lower = rawStr.toLowerCase()
-    parts.push(lower)
+    parts.push(rawStr)
     cursor += lower.length
 
     segments.push({
@@ -96,17 +107,13 @@ export function buildPageTextIndex(
     prevLastChar = rawStr[rawStr.length - 1]
     prevBottom = boxTop + boxH
     prevRight = boxLeft + boxW
-
-    if (item.hasEOL) {
-      parts.push(' ')
-      cursor += 1
-      prevLastChar = ' '
-    }
   }
 
+  const displayText = parts.join('')
   return {
     page: pageNumber,
-    fullTextLower: parts.join(''),
+    displayText,
+    fullTextLower: displayText.toLowerCase(),
     segments
   }
 }
@@ -167,7 +174,7 @@ export function searchPageTextIndex(index: PageTextIndex, rawQuery: string): Sea
     }
 
     if (rects.length > 0) {
-      matches.push({ page: index.page, rects })
+      matches.push({ page: index.page, rects, start: matchStart, end: matchEnd })
     }
 
     pos = hay.indexOf(query, pos + Math.max(1, query.length))

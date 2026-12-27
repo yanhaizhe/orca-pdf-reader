@@ -1,7 +1,9 @@
+import { t } from './locale'
 // Strict runtime validation & sanitization for imported `.annotations.json` payloads.
 import {
   ANNOTATION_COLORS,
   type AnnotationColor,
+  type DocSummary,
   type MdLinkRef,
   type NormalizedPoint,
   type NormalizedRect,
@@ -76,7 +78,7 @@ export function sanitizeAnnotation(raw: unknown, maxPages: number): PdfAnnotatio
     return null
   }
   const obj = raw as Record<string, unknown>
-  if (typeof obj.id !== 'string' || !obj.id.trim()) {
+  if (typeof obj.id !== 'string' || !/^[\w.:-]{1,128}$/.test(obj.id)) {
     return null
   }
   if (!isFiniteNumber(obj.page)) {
@@ -183,8 +185,7 @@ export function sanitizeBookmark(raw: unknown, maxPages: number): PdfBookmark | 
     typeof obj.id === 'string' && obj.id.trim()
       ? obj.id.trim().slice(0, 128)
       : `bm_imp_${page}_${Date.now().toString(36)}`
-  const label =
-    typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : `第 ${page} 页`
+  const label = typeof obj.label === 'string' ? obj.label.trim() : ''
   return {
     id,
     page,
@@ -195,16 +196,37 @@ export function sanitizeBookmark(raw: unknown, maxPages: number): PdfBookmark | 
 
 export function parseImportedAnnotationsJson(
   jsonText: string,
-  maxPages: number
-): { annotations: PdfAnnotation[]; bookmarks: PdfBookmark[]; skipped: number } {
+  maxPages: number,
+  doc?: DocSummary
+) {
   const parsed = JSON.parse(jsonText) as {
+    summary?: Partial<DocSummary>
+    version?: unknown
     annotations?: unknown
     bookmarks?: unknown
   }
   if (!parsed || typeof parsed !== 'object') {
-    throw new Error('JSON 根结构必须为对象')
+    throw new Error(t('JSON 根结构必须为对象'))
   }
 
+  if (parsed.version !== undefined && parsed.version !== 1) throw new Error(t('不支持的备份版本'))
+  if (!Array.isArray(parsed.annotations) && !Array.isArray(parsed.bookmarks)) {
+    throw new Error(t('缺少批注或书签列表'))
+  }
+  const source = parsed.summary
+  let verified = false
+  if (doc && source) {
+    const hashes = new Set([doc.sha256, ...doc.knownHashes].filter(Boolean))
+    const matchesHash = [source.sha256, ...(Array.isArray(source.knownHashes) ? source.knownHashes : [])]
+      .some(hash => typeof hash === 'string' && hashes.has(hash))
+    const matchesFp = Boolean(source.pdfFingerprint && source.pdfFingerprint === doc.pdfFingerprint)
+    verified = matchesHash || matchesFp
+    if ((source.totalPages !== undefined && source.totalPages !== maxPages) ||
+        (!verified && (source.sha256 || source.pdfFingerprint || source.knownHashes?.length ||
+          (source.docId && source.docId !== doc.docId)))) {
+      throw new Error(t('备份的文档指纹或页数与当前 PDF 不符，已取消导入。'))
+    }
+  }
   const rawAnnots = Array.isArray(parsed.annotations) ? parsed.annotations : []
   const rawBookmarks = Array.isArray(parsed.bookmarks) ? parsed.bookmarks : []
   let skipped = 0
@@ -229,5 +251,8 @@ export function parseImportedAnnotationsJson(
     }
   }
 
-  return { annotations, bookmarks, skipped }
+  const byId = new Map(annotations.map(a => [a.id, a]))
+  const byPage = new Map(bookmarks.map(b => [b.page, b]))
+  skipped += annotations.length - byId.size + bookmarks.length - byPage.size
+  return { annotations: [...byId.values()], bookmarks: [...byPage.values()], skipped, verified }
 }

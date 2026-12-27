@@ -1,3 +1,4 @@
+import type { DocChanges } from './changes'
 // Shared typed RPC & event contract between the PDF custom editor, the sidebar panel, and the worker.
 import type {
   AnnotationSummaryItem,
@@ -23,6 +24,8 @@ export interface LibrarySnapshot {
 }
 
 export interface ResolveDocumentInput {
+  locale?: string
+  embedded?: PdfAnnotation[]
   sha256: string
   pdfFingerprint?: string
   metadataTitle?: string
@@ -54,7 +57,7 @@ declare module 'orca' {
   interface PluginRequests {
     /** Sidebar: fetch workspace PDFs, reading progress index, and recent annotations. */
     'pdf.getSnapshot': {
-      input: { rescan?: boolean } | undefined
+      input: { rescan?: boolean; locale?: string } | undefined
       output: LibrarySnapshot
     }
     /** Editor: resolve or register an opened PDF by sha256 + fingerprint and return saved progress & annotations. */
@@ -71,10 +74,11 @@ declare module 'orca' {
     'pdf.saveDocData': {
       input: {
         docId: string
+        changes?: DocChanges
         annotations?: PdfAnnotation[]
         bookmarks?: PdfBookmark[]
       }
-      output: { summary: DocSummary; data: DocAnnotationsData }
+      output: { summary: DocSummary; data: DocAnnotationsData; conflicts: number }
     }
     /** Editor: register a new SHA-256 hash for an existing docId right before baking annotations into PDF bytes. */
     'pdf.registerBakedHash': {
@@ -134,6 +138,7 @@ declare module 'orca' {
         relativePath: string
         heading?: string
         createIfMissing?: boolean
+        previousContent?: string
         content: string
       }
       output: {

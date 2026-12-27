@@ -1,3 +1,4 @@
+import { languageSetting, resolveLanguage, translator, type LanguageSetting, type Translate } from './i18n'
 // Right-sidebar components panel ("PDF 书架与笔记"): displays reading progress across documents,
 // continues reading at exact saved page/scroll offset, lists workspace PDFs, and browses/exports annotations.
 import {
@@ -8,6 +9,9 @@ import {
   Callout,
   Card,
   EmptyState,
+  env,
+  Select,
+  settings,
   files,
   Heading,
   IconButton,
@@ -32,7 +36,7 @@ import {
 import { hasMarkdownSyntax } from './md-utils'
 import type { LibrarySnapshot } from './protocol'
 import {
-  ANNOTATION_COLORS,
+  colorLabelFor,
   annotationKindLabel,
   cleanJson,
   computeProgressPercent,
@@ -43,6 +47,21 @@ import {
   type MdLinkRef,
   type WorkspacePdfFile
 } from './types'
+
+const languageAtom = atom<LanguageSetting>('auto')
+const panelLanguage = () => resolveLanguage(read(languageAtom), env.locale)
+const t: Translate = (key, ...values) => translator(panelLanguage())(key, ...values)
+
+async function chooseLanguage(value: string) {
+  const pref = languageSetting(value)
+  try {
+    await settings.set('language', pref)
+    set(languageAtom, pref)
+    set(bannerAtom, null)
+  } catch {
+    set(bannerAtom, { tone: 'danger', message: t('无法保存语言设置。') })
+  }
+}
 
 const snapshotAtom = atom<LibrarySnapshot>({
   workspaceId: null,
@@ -78,12 +97,12 @@ async function refreshSnapshot(rescan = false, silent = false): Promise<void> {
     set(loadingAtom, true)
   }
   try {
-    const snap = await plugin.request('pdf.getSnapshot', { rescan })
+    const snap = await plugin.request('pdf.getSnapshot', { rescan, locale: env.locale })
     set(snapshotAtom, snap)
   } catch (err) {
     set(bannerAtom, {
       tone: 'danger',
-      message: err instanceof Error ? err.message : '加载 PDF 书架数据失败'
+      message: err instanceof Error ? err.message : t('加载 PDF 书架数据失败')
     })
   } finally {
     if (!silent) {
@@ -140,7 +159,7 @@ async function resetDocProgress(doc: DocSummary): Promise<void> {
       resetProgress: true
     })
   )
-  set(bannerAtom, { tone: 'accent', message: '已重置阅读进度至第 1 页（批注与书签已保留）' })
+  set(bannerAtom, { tone: 'accent', message: t('已重置阅读进度至第 1 页（批注与书签已保留）') })
   await refreshSnapshot(false, true)
 }
 
@@ -161,7 +180,7 @@ async function saveRename(docId: string): Promise<void> {
 async function removeRecord(docId: string): Promise<void> {
   set(confirmDeleteDocIdAtom, null)
   await plugin.request('pdf.removeDocRecord', { docId })
-  set(bannerAtom, { tone: 'neutral', message: '已移除该文档的阅读进度与批注记录' })
+  set(bannerAtom, { tone: 'neutral', message: t('已移除该文档的阅读进度与批注记录') })
   await refreshSnapshot(false, true)
 }
 
@@ -177,12 +196,12 @@ async function exportMarkdownNotes(docId?: string): Promise<void> {
       data: markdown
     })
     if (res.status === 'saved') {
-      set(bannerAtom, { tone: 'success', message: `已导出阅读笔记：${suggestedName}` })
+      set(bannerAtom, { tone: 'success', message: t('已导出阅读笔记：{0}', suggestedName) })
     }
   } catch (err) {
     set(bannerAtom, {
       tone: 'warning',
-      message: err instanceof Error ? err.message : '导出笔记失败'
+      message: err instanceof Error ? err.message : t('导出笔记失败')
     })
   }
 }
@@ -200,7 +219,18 @@ export function setup(ctx: PanelContext): () => void {
     }, delayMs)
   }
 
+  async function refreshLanguage() {
+    const value = await settings.get('language').catch(() => 'auto')
+    if (!ctx.signal.aborted) {
+      set(languageAtom, languageSetting(value))
+      set(bannerAtom, null)
+    }
+  }
+  void refreshLanguage()
   ctx.subscriptions.push(
+    settings.onDidChange(({ key }) => {
+      if (key === 'language') void refreshLanguage()
+    }),
     plugin.on('pdf.libraryChanged', (payload) => {
       if (payload?.kind === 'progress') {
         scheduleRefresh(600)
@@ -223,27 +253,27 @@ export function setup(ctx: PanelContext): () => void {
 }
 
 function renderContinueHero(doc: DocSummary) {
-  const title = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
+  const title = doc.customTitle || doc.fileName || doc.title || t('PDF 文档')
   const pct = computeProgressPercent(doc)
   return (
     <Card
-      title={`最近阅读：${title}`}
-      description={doc.relativePath ? doc.relativePath : `共 ${doc.totalPages} 页`}
+      title={t('最近阅读：{0}', title)}
+      description={doc.relativePath ? doc.relativePath : t('共 {0} 页', doc.totalPages)}
     >
       <Stack gap="sm">
         <Row justify="between" align="center">
           <Text size="xs" muted>
-            第 {doc.currentPage} / {doc.totalPages} 页（最远第 {doc.furthestPage} 页）
+            {t('第 {0} / {1} 页（最远第 {2} 页）', doc.currentPage, doc.totalPages, doc.furthestPage)}
           </Text>
           <Badge tone={doc.completed ? 'success' : 'accent'}>
-            {doc.completed ? '已读完' : `${pct}%`}
+            {doc.completed ? t('已读完') : `${pct}%`}
           </Badge>
         </Row>
-        {ui.has('Progress') ? <Progress label="阅读进度" labelHidden value={pct} /> : null}
+        {ui.has('Progress') ? <Progress label={t('阅读进度')} labelHidden value={pct} /> : null}
         <Row justify="between" align="center" wrap>
           <Text size="xs" muted>
-            批注 {doc.annotationCount} · 书签 {doc.bookmarkCount} · 累计{' '}
-            {formatReadingDuration(doc.totalReadingSeconds)} ·{' '}
+            {t('批注 {0} · 书签 {1}', doc.annotationCount, doc.bookmarkCount)} · {t('累计')}{' '}
+            {formatReadingDuration(doc.totalReadingSeconds, panelLanguage())} ·{' '}
             <RelativeTime at={doc.lastReadAt} muted />
           </Text>
           <Button
@@ -261,7 +291,7 @@ function renderContinueHero(doc: DocSummary) {
               })
             }
           >
-            继续阅读
+            {t('继续阅读')}
           </Button>
         </Row>
       </Stack>
@@ -275,7 +305,7 @@ function renderProgressDocCard(
   renamingDocId: string | null,
   renameDraft: string
 ) {
-  const title = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
+  const title = doc.customTitle || doc.fileName || doc.title || t('PDF 文档')
   const pct = computeProgressPercent(doc)
   const isConfirmingDelete = confirmDeleteDocId === doc.docId
   const isRenaming = renamingDocId === doc.docId
@@ -295,15 +325,15 @@ function renderProgressDocCard(
           {title}
         </Text>
         <Badge tone={doc.completed ? 'success' : 'accent'}>
-          {doc.completed ? '已读完' : `${doc.currentPage}/${doc.totalPages} (${pct}%)`}
+          {doc.completed ? t('已读完') : `${doc.currentPage}/${doc.totalPages} (${pct}%)`}
         </Badge>
       </Row>
       {isRenaming ? (
         <Row gap="xs" align="center">
           <Input
-            label="自定义书名"
+            label={t('自定义书名')}
             labelHidden
-            placeholder="留空则恢复默认文件名"
+            placeholder={t('留空则恢复默认文件名')}
             value={renameDraft}
             onChange={(val) => set(renameDraftAtom, val)}
             onSubmit={() => void saveRename(doc.docId)}
@@ -314,7 +344,7 @@ function renderProgressDocCard(
             tone="accent"
             onPress={() => void saveRename(doc.docId)}
           >
-            保存
+            {t('保存')}
           </Button>
           <Button
             size="xs"
@@ -324,7 +354,7 @@ function renderProgressDocCard(
               set(renameDraftAtom, '')
             }}
           >
-            取消
+            {t('取消')}
           </Button>
         </Row>
       ) : null}
@@ -333,16 +363,16 @@ function renderProgressDocCard(
           {doc.relativePath}
         </Text>
       ) : null}
-      {ui.has('Progress') ? <Progress label="进度" labelHidden value={pct} /> : null}
+      {ui.has('Progress') ? <Progress label={t('进度')} labelHidden value={pct} /> : null}
       <Text size="xs" muted>
-        批注 {doc.annotationCount} · 书签 {doc.bookmarkCount} ·{' '}
-        {formatReadingDuration(doc.totalReadingSeconds)} · <RelativeTime at={doc.lastReadAt} muted />
+        {t('批注 {0} · 书签 {1}', doc.annotationCount, doc.bookmarkCount)} ·{' '}
+        {formatReadingDuration(doc.totalReadingSeconds, panelLanguage())} · <RelativeTime at={doc.lastReadAt} muted />
       </Text>
       {isConfirmingDelete ? (
         <Callout tone="danger" icon="warning">
           <Stack gap="xs">
             <Text size="xs">
-              确认删除此记录？将永久清空 {doc.annotationCount} 条批注与 {doc.bookmarkCount} 个书签（不影响原 PDF 文件）。
+              {t('确认删除此记录？将永久清空 {0} 条批注与 {1} 个书签（不影响原 PDF 文件）。', doc.annotationCount, doc.bookmarkCount)}
             </Text>
             <Row justify="end" gap="xs">
               <Button
@@ -350,7 +380,7 @@ function renderProgressDocCard(
                 variant="ghost"
                 onPress={() => set(confirmDeleteDocIdAtom, null)}
               >
-                取消
+                {t('取消')}
               </Button>
               <Button
                 size="xs"
@@ -358,7 +388,7 @@ function renderProgressDocCard(
                 tone="danger"
                 onPress={() => void removeRecord(doc.docId)}
               >
-                确认删除
+                {t('确认删除')}
               </Button>
             </Row>
           </Stack>
@@ -380,7 +410,7 @@ function renderProgressDocCard(
               })
             }
           >
-            打开续读
+            {t('打开续读')}
           </Button>
           <Button
             size="xs"
@@ -388,7 +418,7 @@ function renderProgressDocCard(
             icon="check"
             onPress={() => void toggleCompleted(doc)}
           >
-            {doc.completed ? '设为在读' : '标记读完'}
+            {doc.completed ? t('设为在读') : t('标记读完')}
           </Button>
         </Row>
         <Row gap="xs">
@@ -396,8 +426,8 @@ function renderProgressDocCard(
             size="xs"
             variant="ghost"
             icon="edit"
-            label={`重命名 ${title}`}
-            tooltip="自定义文档显示名称"
+            label={t('重命名 {0}', title)}
+            tooltip={t('自定义文档显示名称')}
             onPress={() => {
               set(confirmDeleteDocIdAtom, null)
               set(renamingDocIdAtom, isRenaming ? null : doc.docId)
@@ -408,16 +438,16 @@ function renderProgressDocCard(
             size="xs"
             variant="ghost"
             icon="refresh"
-            label={`重置 ${title} 进度`}
-            tooltip="重置阅读进度到第 1 页（保留批注）"
+            label={t('重置 {0} 进度', title)}
+            tooltip={t('重置阅读进度到第 1 页（保留批注）')}
             onPress={() => void resetDocProgress(doc)}
           />
           <IconButton
             size="xs"
             variant="ghost"
             icon="download"
-            label={`导出 ${title} 笔记`}
-            tooltip="导出 Markdown 阅读笔记"
+            label={t('导出 {0} 笔记', title)}
+            tooltip={t('导出 Markdown 阅读笔记')}
             onPress={() => void exportMarkdownNotes(doc.docId)}
           />
           <IconButton
@@ -425,8 +455,8 @@ function renderProgressDocCard(
             variant="ghost"
             tone="danger"
             icon="delete"
-            label={`删除 ${title} 记录`}
-            tooltip="移除此文档的进度与批注记录"
+            label={t('删除 {0} 记录', title)}
+            tooltip={t('移除此文档的进度与批注记录')}
             onPress={() => {
               set(renamingDocIdAtom, null)
               set(confirmDeleteDocIdAtom, isConfirmingDelete ? null : doc.docId)
@@ -457,21 +487,21 @@ function renderWorkspacePdfRow(file: WorkspacePdfFile, docs: Record<string, DocS
         </Text>
         {tracked ? (
           <Badge tone={tracked.completed ? 'success' : 'accent'}>
-            {tracked.completed ? '已读完' : `在读 ${pct}%`}
+            {tracked.completed ? t('已读完') : t('在读 {0}%', pct)}
           </Badge>
         ) : (
-          <Badge tone="neutral">未读</Badge>
+          <Badge tone="neutral">{t('未读')}</Badge>
         )}
       </Row>
       <Text size="xs" muted truncate>
         {file.relativePath} · {formatFileSize(file.sizeBytes)}
       </Text>
-      {tracked && ui.has('Progress') ? <Progress label="进度" labelHidden value={pct} /> : null}
+      {tracked && ui.has('Progress') ? <Progress label={t('进度')} labelHidden value={pct} /> : null}
       <Row justify="between" align="center">
         <Text size="xs" muted>
           {tracked
-            ? `第 ${tracked.currentPage}/${tracked.totalPages} 页 · 批注 ${tracked.annotationCount}`
-            : '点击即可在 Orca 标签页中阅读与批注'}
+            ? t('第 {0}/{1} 页 · 批注 {2}', tracked.currentPage, tracked.totalPages, tracked.annotationCount)
+            : t('点击即可在 Orca 标签页中阅读与批注')}
         </Text>
         <Button
           size="xs"
@@ -487,7 +517,7 @@ function renderWorkspacePdfRow(file: WorkspacePdfFile, docs: Record<string, DocS
             })
           }
         >
-          {tracked ? '继续阅读' : '开始阅读'}
+          {tracked ? t('继续阅读') : t('开始阅读')}
         </Button>
       </Row>
     </Box>
@@ -496,8 +526,8 @@ function renderWorkspacePdfRow(file: WorkspacePdfFile, docs: Record<string, DocS
 
 function renderAnnotationRow(item: AnnotationSummaryItem) {
   const { annotation } = item
-  const colorLabel = ANNOTATION_COLORS[annotation.color]?.label ?? annotation.color
-  const kindLabel = annotationKindLabel(annotation.kind)
+  const colorLabel = colorLabelFor(annotation.color, panelLanguage())
+  const kindLabel = annotationKindLabel(annotation.kind, panelLanguage())
   const quote =
     annotation.kind === 'highlight' ||
     annotation.kind === 'underline' ||
@@ -519,7 +549,7 @@ function renderAnnotationRow(item: AnnotationSummaryItem) {
         <Text size="xs" weight="semibold" truncate>
           {item.docTitle}
         </Text>
-        <Badge tone="accent">第 {annotation.page} 页</Badge>
+        <Badge tone="accent">{t('第 {0} 页', annotation.page)}</Badge>
       </Row>
       <Row justify="between" align="center">
         <Badge tone="neutral">
@@ -551,7 +581,7 @@ function renderAnnotationRow(item: AnnotationSummaryItem) {
             icon="link"
             onPress={() => void openMdInEditor(annotation.linkedMd!)}
           >
-            打开 MD
+            {t('打开 MD')}
           </Button>
         </Row>
       ) : null}
@@ -570,7 +600,7 @@ function renderAnnotationRow(item: AnnotationSummaryItem) {
             })
           }
         >
-          跳转定位
+          {t('跳转定位')}
         </Button>
       </Row>
     </Box>
@@ -596,7 +626,7 @@ function renderLinkedMdGroupCard(
         <Text size="sm" weight="semibold" truncate>
           {mdPath}
         </Text>
-        <Badge tone="success">{items.length} 条摘录</Badge>
+        <Badge tone="success">{t('{0} 条摘录', items.length)}</Badge>
       </Row>
       {firstLink ? (
         <Row justify="end">
@@ -606,7 +636,7 @@ function renderLinkedMdGroupCard(
             icon="file-text"
             onPress={() => void openMdInEditor(firstLink)}
           >
-            打开 MD 页面
+            {t('打开 MD 页面')}
           </Button>
         </Row>
       ) : null}
@@ -631,7 +661,7 @@ function renderLinkedMdGroupCard(
             >
               <Row justify="between" align="center">
                 <Text size="xs" weight="medium" truncate>
-                  {item.docTitle} · 第 {annotation.page} 页
+                  {item.docTitle} · {t('第 {0} 页', annotation.page)}
                 </Text>
                 <Button
                   size="xs"
@@ -647,7 +677,7 @@ function renderLinkedMdGroupCard(
                     })
                   }
                 >
-                  回到 PDF
+                  {t('回到 PDF')}
                 </Button>
               </Row>
               {quote ? (
@@ -725,12 +755,12 @@ export default function PdfLibraryPanel() {
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading level={2}>PDF 书架与笔记</Heading>
+        <Heading level={2}>{t('PDF 书架与笔记')}</Heading>
         <Row gap="xs">
           <IconButton
             icon="download"
-            label="导出全部笔记"
-            tooltip="将全部 PDF 阅读进度与批注导出为 Markdown"
+            label={t('导出全部笔记')}
+            tooltip={t('将全部 PDF 阅读进度与批注导出为 Markdown')}
             variant="ghost"
             size="sm"
             disabled={allDocs.length === 0}
@@ -738,8 +768,8 @@ export default function PdfLibraryPanel() {
           />
           <IconButton
             icon="refresh"
-            label="扫描工作区 PDF"
-            tooltip="重新扫描当前工作区的 PDF 文件"
+            label={t('扫描工作区 PDF')}
+            tooltip={t('重新扫描当前工作区的 PDF 文件')}
             variant="ghost"
             size="sm"
             onPress={() => void refreshSnapshot(true)}
@@ -747,6 +777,17 @@ export default function PdfLibraryPanel() {
         </Row>
       </Row>
 
+      <Select
+        label={t('界面语言')}
+        labelHidden
+        value={read(languageAtom)}
+        options={[
+          { value: 'auto', label: t('跟随 Orca') },
+          { value: 'zh-CN', label: '简体中文' },
+          { value: 'en', label: 'English' }
+        ]}
+        onChange={value => void chooseLanguage(value)}
+      />
       {banner ? (
         <Callout tone={banner.tone} icon="info">
           <Row justify="between" align="center">
@@ -755,7 +796,7 @@ export default function PdfLibraryPanel() {
               size="xs"
               variant="ghost"
               icon="close"
-              label="关闭提示"
+              label={t('关闭提示')}
               onPress={() => set(bannerAtom, null)}
             />
           </Row>
@@ -765,33 +806,33 @@ export default function PdfLibraryPanel() {
       {heroDoc ? renderContinueHero(heroDoc) : null}
 
       <Input
-        label="搜索 PDF 或批注"
+        label={t('搜索 PDF 或批注')}
         labelHidden
         type="search"
-        placeholder="搜索书名、文件路径或批注摘录..."
+        placeholder={t('搜索书名、文件路径或批注摘录...')}
         value={read(searchQueryAtom)}
         onChange={(val) => set(searchQueryAtom, val)}
       />
 
       <Tabs
-        label="PDF 管理标签页"
+        label={t('PDF 管理标签页')}
         value={tab}
         onChange={(next) => set(activeTabAtom, next)}
       >
-        <Tab value="progress" label={`在读 (${allDocs.length})`} icon="book">
+        <Tab value="progress" label={t('在读 ({0})', allDocs.length)} icon="book">
           <Stack gap="sm">
             {isLoading && allDocs.length === 0 ? (
               <Row gap="xs" align="center">
-                <Spinner label="加载中" />
+                <Spinner label={t('加载中')} />
                 <Text size="xs" muted>
-                  正在读取阅读记录…
+                  {t('正在读取阅读记录…')}
                 </Text>
               </Row>
             ) : filteredDocs.length === 0 ? (
               <EmptyState
                 icon="book"
-                title={query ? '没有匹配的阅读记录' : '暂无阅读记录'}
-                description="在 Orca 文件树中点击任意 .pdf 文件，即可开启自动进度追踪与多色高亮批注。"
+                title={query ? t('没有匹配的阅读记录') : t('暂无阅读记录')}
+                description={t('在 Orca 文件树中点击任意 .pdf 文件，即可开启自动进度追踪与多色高亮批注。')}
               />
             ) : (
               filteredDocs.map((doc) =>
@@ -803,20 +844,20 @@ export default function PdfLibraryPanel() {
 
         <Tab
           value="workspace"
-          label={`工作区 (${snap.workspacePdfs.length})`}
+          label={t('工作区 ({0})', snap.workspacePdfs.length)}
           icon="folder"
         >
           <Stack gap="sm">
             {snap.workspaceName ? (
               <Text size="xs" muted>
-                当前工作区：{snap.workspaceName}
+                {t('当前工作区：{0}', snap.workspaceName)}
               </Text>
             ) : null}
             {filteredWorkspacePdfs.length === 0 ? (
               <EmptyState
                 icon="folder"
-                title={query ? '未找到匹配的 PDF 文件' : '当前工作区未发现 PDF 文件'}
-                description="将 .pdf 文档放入当前工作区目录后，点击右上角刷新即可在此一键打开。"
+                title={query ? t('未找到匹配的 PDF 文件') : t('当前工作区未发现 PDF 文件')}
+                description={t('将 .pdf 文档放入当前工作区目录后，点击右上角刷新即可在此一键打开。')}
               />
             ) : (
               filteredWorkspacePdfs.map((file) =>
@@ -828,15 +869,15 @@ export default function PdfLibraryPanel() {
 
         <Tab
           value="notes"
-          label={`批注 (${snap.recentAnnotations.length})`}
+          label={t('批注 ({0})', snap.recentAnnotations.length)}
           icon="file-text"
         >
           <Stack gap="sm">
             {filteredAnnotations.length === 0 ? (
               <EmptyState
                 icon="file-text"
-                title={query ? '未找到匹配的批注' : '暂无批注摘录'}
-                description="阅读 PDF 时划选文字即可高亮，或使用便签、框选与画笔工具记录 Markdown 批注。"
+                title={query ? t('未找到匹配的批注') : t('暂无批注摘录')}
+                description={t('阅读 PDF 时划选文字即可高亮，或使用便签、框选与画笔工具记录 Markdown 批注。')}
               />
             ) : (
               filteredAnnotations.map((item) => renderAnnotationRow(item))
@@ -846,15 +887,15 @@ export default function PdfLibraryPanel() {
 
         <Tab
           value="links"
-          label={`MD 关联 (${linkedMdEntries.length})`}
+          label={t('MD 关联 ({0})', linkedMdEntries.length)}
           icon="link"
         >
           <Stack gap="sm">
             {linkedMdEntries.length === 0 ? (
               <EmptyState
                 icon="link"
-                title={query ? '未找到匹配的 MD 关联' : '暂无关联的 Markdown 页面'}
-                description="在 PDF 中划选语句点击「🔗 关联 MD」，即可把原文摘录绑定到工作区 .md 笔记并实现双向跳转。"
+                title={query ? t('未找到匹配的 MD 关联') : t('暂无关联的 Markdown 页面')}
+                description={t('在 PDF 中划选语句点击「🔗 关联 MD」，即可把原文摘录绑定到工作区 .md 笔记并实现双向跳转。')}
               />
             ) : (
               linkedMdEntries.map(([mdPath, items]) => renderLinkedMdGroupCard(mdPath, items))
@@ -865,7 +906,7 @@ export default function PdfLibraryPanel() {
 
       <Separator />
       <Text size="xs" muted>
-        提示：阅读进度与批注默认实时无感保存；如需写回原 PDF，可在阅读器右上角点击「导出 / 写回」。
+        {t('提示：阅读进度与批注默认实时无感保存；如需写回原 PDF，可在阅读器右上角点击「导出 / 写回」。')}
       </Text>
     </Stack>
   )

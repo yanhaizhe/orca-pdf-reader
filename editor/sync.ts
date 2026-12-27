@@ -1,3 +1,5 @@
+import { t } from './locale'
+import { diffDoc, mergeDocChanges, restoreEmbedded } from '../src/changes'
 // Custom editor sync bridge: hashes PDF bytes, connects to Orca's bytes document API,
 // and syncs reading progress & annotations through the worker (with direct orca.storage failsafe).
 import type {
@@ -61,7 +63,7 @@ export async function resolveOpenedPdf(
   }
 
   if (!orca.storage) {
-    throw new Error('orca.storage 不可用，请检查插件 storage:own 权限')
+    throw new Error(t('orca.storage 不可用，请检查插件 storage:own 权限'))
   }
   const rawIndex = await orca.storage.get(STORAGE_INDEX_KEY)
   const index = parseLibraryIndex(rawIndex)
@@ -93,7 +95,9 @@ export async function resolveOpenedPdf(
     index.docs[docId] = summary
   }
   const rawData = await orca.storage.get(docStorageKey(summary.docId))
-  const data = parseDocAnnotations(summary.docId, rawData)
+  const stored = parseDocAnnotations(summary.docId, rawData)
+  const data = restoreEmbedded(stored, safeInput.embedded)
+  if (data !== stored) await orca.storage.set(docStorageKey(summary.docId), toStorageJson(data))
   summary.annotationCount = data.annotations.length
   summary.bookmarkCount = data.bookmarks.length
   index.lastActiveDocId = summary.docId
@@ -150,13 +154,16 @@ export async function persistReadingProgress(
 export async function persistDocAnnotations(
   docId: string,
   annotations?: PdfAnnotation[],
-  bookmarks?: PdfBookmark[]
-): Promise<{ summary: DocSummary | null; data: DocAnnotationsData }> {
-  const payload = cleanJson({
+  bookmarks?: PdfBookmark[],
+  base?: DocAnnotationsData
+): Promise<{ summary: DocSummary | null; data: DocAnnotationsData; conflicts: number }> {
+  const baseline = base ?? { docId, annotations: [], bookmarks: [] }
+  const changes = diffDoc(baseline, {
     docId,
-    ...(annotations !== undefined ? { annotations } : {}),
-    ...(bookmarks !== undefined ? { bookmarks } : {})
+    annotations: annotations ?? baseline.annotations,
+    bookmarks: bookmarks ?? baseline.bookmarks
   })
+  const payload = cleanJson({ docId, changes })
 
   try {
     if (orca.plugin && typeof orca.plugin.request === 'function') {
@@ -166,30 +173,28 @@ export async function persistDocAnnotations(
     console.warn('[pdf-reader] worker saveDocData failed, falling back to direct orca.storage:', err)
   }
 
-  // Direct storage failsafe so highlights, notes, and bookmarks NEVER fail to save
-  if (!orca.storage) {
-    throw new Error('无法访问插件存储 (orca.storage)')
-  }
-  const rawData = await orca.storage.get(docStorageKey(docId))
-  const current = parseDocAnnotations(docId, rawData)
-  const next: DocAnnotationsData = cleanJson({
-    docId,
-    annotations: annotations ?? current.annotations,
-    bookmarks: bookmarks ?? current.bookmarks
-  })
-  await orca.storage.set(docStorageKey(docId), toStorageJson(next))
+  const fallback = async () => {
+    if (!orca.storage) throw new Error(t('无法访问插件存储 (orca.storage)'))
+    const rawData = await orca.storage.get(docStorageKey(docId))
+    const current = parseDocAnnotations(docId, rawData)
+    const { data: next, conflicts } = mergeDocChanges(current, changes)
+    if (next !== current) await orca.storage.set(docStorageKey(docId), toStorageJson(next))
 
-  const rawIndex = await orca.storage.get(STORAGE_INDEX_KEY)
-  const index = parseLibraryIndex(rawIndex)
-  const summary = index.docs[docId] ?? null
-  if (summary) {
-    summary.annotationCount = next.annotations.length
-    summary.bookmarkCount = next.bookmarks.length
-    summary.lastReadAt = Date.now()
-    index.lastActiveDocId = docId
-    await orca.storage.set(STORAGE_INDEX_KEY, toStorageJson(index))
+    const rawIndex = await orca.storage.get(STORAGE_INDEX_KEY)
+    const index = parseLibraryIndex(rawIndex)
+    const summary = index.docs[docId] ?? null
+    if (summary) {
+      summary.annotationCount = next.annotations.length
+      summary.bookmarkCount = next.bookmarks.length
+      summary.lastReadAt = Date.now()
+      index.lastActiveDocId = docId
+      await orca.storage.set(STORAGE_INDEX_KEY, toStorageJson(index))
+    }
+    return { summary: summary ? cleanJson(summary) : null, data: next, conflicts }
   }
-  return { summary: summary ? cleanJson(summary) : null, data: next }
+  return typeof navigator !== 'undefined' && navigator.locks
+    ? navigator.locks.request('pdfReader.storage', fallback)
+    : fallback()
 }
 
 export async function registerBakedPdfHash(docId: string, newSha256: string): Promise<void> {
@@ -228,7 +233,7 @@ export interface BytesEditorController {
 export async function connectPdfBytesDocument(): Promise<BytesEditorController> {
   const docApi = orca.document
   if (!docApi) {
-    throw new Error('orca.document is required for PDF custom editor')
+    throw new Error(t('此阅读器需要 Orca 的文档接口。'))
   }
 
   const initial = await docApi.get()
@@ -244,7 +249,7 @@ export async function connectPdfBytesDocument(): Promise<BytesEditorController> 
 
   const sendEdit = async (bytesToSend: Uint8Array): Promise<void> => {
     if (isReadOnly) {
-      throw Object.assign(new Error('当前 PDF 标签页为只读模式'), { code: 'not_permitted' })
+      throw Object.assign(new Error(t('当前 PDF 标签页为只读模式')), { code: 'not_permitted' })
     }
     const baseVersion = currentVersion
     const copy = bytesToSend.slice()

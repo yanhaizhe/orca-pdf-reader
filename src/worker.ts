@@ -1,3 +1,5 @@
+import { languageSetting, resolveLanguage, translator } from './i18n'
+import { diffDoc, mergeDocChanges, restoreEmbedded } from './changes'
 // Plugin background worker: scans workspace PDFs, manages atomic progress & annotation storage,
 // serves custom editor & sidebar panel RPCs, handles palette commands, and updates the status bar.
 import { createHash } from 'node:crypto'
@@ -5,7 +7,7 @@ import { createReadStream } from 'node:fs'
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { extractMarkdownHeadings, insertMarkdownSnippet } from './md-utils'
+import { extractMarkdownHeadings, syncMarkdownExcerpt } from './md-utils'
 import type {
   LibrarySnapshot,
   ResolveDocumentInput,
@@ -303,6 +305,35 @@ function truncateLabel(value: string, maxChars: number): string {
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  // The worker has no locale API. Remember the most recent locale supplied by
+  // an editor or library so commands can use it even before a panel reopens.
+  const localeKey = 'pdfReader.hostLocale'
+  let locale = ''
+  let preference = languageSetting(null)
+  const language = () => resolveLanguage(preference, locale)
+  const t: ReturnType<typeof translator> = (key, ...args) => translator(language())(key, ...args)
+  const languageReady = Promise.all([
+    orca.settings.get('language').catch(() => undefined),
+    orca.storage.get(localeKey).catch(() => null)
+  ]).then(([pref, remembered]) => {
+    preference = languageSetting(pref)
+    if (typeof remembered === 'string') locale = remembered
+  })
+
+  async function useLocale(tag?: string) {
+    await languageReady
+    if (tag && tag !== locale) {
+      locale = tag
+      await orca.storage.set(localeKey, tag).catch(() => undefined)
+    }
+  }
+  orca.settings.onDidChange(async ({ key }) => {
+    if (key !== 'language') return
+    await languageReady
+    preference = languageSetting(await orca.settings.get('language'))
+    await refreshStatusBar()
+  })
+
   let mutationChain: Promise<void> = Promise.resolve()
   let cachedWorkspacePdfs: WorkspacePdfFile[] = []
   let cachedWorkspaceId: string | null = null
@@ -336,6 +367,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     ) => Promise<import('orca').PluginRequestOutput<K>>
   ): void {
     orca.panels.handle(name, async (input, context) => {
+      await languageReady
       const out = await handler(input, context)
       return cleanJson(out)
     })
@@ -367,6 +399,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function refreshStatusBar(index?: LibraryIndex): Promise<void> {
+    await languageReady
     if (!orca.host.has('statusBar.update')) {
       return
     }
@@ -383,7 +416,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           icon: 'book',
           text: count > 0 ? `PDF (${count})` : 'PDF',
           tone: 'neutral',
-          tooltip: count > 0 ? `当前工作区发现 ${count} 个 PDF 文件` : 'PDF 阅读器与批注',
+          tooltip: count > 0 ? t('当前工作区发现 {0} 个 PDF 文件', count) : t('PDF 阅读器与批注'),
           visible: true
         })
         .catch(() => undefined)
@@ -398,7 +431,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       62
     )
     const tooltip = truncateLabel(
-      `继续阅读《${displayTitle}》— 第 ${activeDoc.currentPage}/${activeDoc.totalPages} 页 (${pct}%) · 批注 ${activeDoc.annotationCount} 处 · 书签 ${activeDoc.bookmarkCount} 个`,
+      t('继续阅读《{0}》— 第 {1}/{2} 页 ({3}%) · 批注 {4} 处 · 书签 {5} 个', displayTitle, activeDoc.currentPage, activeDoc.totalPages, pct, activeDoc.annotationCount, activeDoc.bookmarkCount),
       250
     )
 
@@ -523,7 +556,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const items: AnnotationSummaryItem[] = []
     for (const { doc, data } of loaded) {
-      const docTitle = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
+      const docTitle = doc.customTitle || doc.fileName || doc.title || t('PDF 文档')
       for (const annotation of data.annotations) {
         items.push({
           docId: doc.docId,
@@ -552,6 +585,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // RPC 1: Get snapshot for sidebar panel
   registerHandler('pdf.getSnapshot', async (input): Promise<LibrarySnapshot> => {
+    await useLocale(input?.locale)
     const ws = await refreshWorkspaceScan(Boolean(input?.rescan))
     const index = await readIndex()
     const recentAnnotations = await collectRecentAnnotations(index)
@@ -569,6 +603,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   registerHandler(
     'pdf.resolveDocument',
     async (input: ResolveDocumentInput): Promise<ResolveDocumentOutput> => {
+      await useLocale(input.locale)
       if (!hasScannedWorkspace) {
         await refreshWorkspaceScan(false).catch(() => undefined)
       }
@@ -645,7 +680,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           index.docs[summary.docId] = summary
         }
 
-        const data = await readDocData(summary.docId)
+        const stored = await readDocData(summary.docId)
+        const data = restoreEmbedded(stored, input.embedded)
+        if (data !== stored) await writeDocData(data)
         summary.annotationCount = data.annotations.length
         summary.bookmarkCount = data.bookmarks.length
         index.lastActiveDocId = summary.docId
@@ -682,7 +719,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       let existing = index.docs[input.docId]
       if (!existing) {
         if (!input.sha256) {
-          throw Object.assign(new Error(`Unknown document: ${input.docId}`), {
+          throw Object.assign(new Error(t('找不到文档 {0}。', input.docId)), {
             code: 'invalid_params'
           })
         }
@@ -760,20 +797,21 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // RPC 4: Save annotations and/or bookmarks
-  registerHandler('pdf.saveDocData', async ({ docId, annotations, bookmarks }) => {
+  registerHandler('pdf.saveDocData', async ({ docId, annotations, bookmarks, changes }) => {
     return serialize(async () => {
       const index = await readIndex()
       const summary = index.docs[docId]
       if (!summary) {
-        throw Object.assign(new Error(`Unknown document: ${docId}`), { code: 'invalid_params' })
+        throw Object.assign(new Error(t('找不到文档 {0}。', docId)), { code: 'invalid_params' })
       }
       const current = await readDocData(docId)
-      const nextData: DocAnnotationsData = {
-        docId,
-        annotations: annotations !== undefined ? annotations : current.annotations,
-        bookmarks: bookmarks !== undefined ? bookmarks : current.bookmarks
-      }
-      await writeDocData(nextData)
+      // Legacy callers without a baseline can upsert, but cannot infer deletions.
+      const patch = changes ?? diffDoc(
+        { docId, annotations: [], bookmarks: [] },
+        { docId, annotations: annotations ?? [], bookmarks: bookmarks ?? [] }
+      )
+      const { data: nextData, conflicts } = mergeDocChanges(current, patch)
+      if (nextData !== current) await writeDocData(nextData)
 
       summary.annotationCount = nextData.annotations.length
       summary.bookmarkCount = nextData.bookmarks.length
@@ -783,7 +821,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await writeIndex(index)
       await refreshStatusBar(index)
       notifyPanels(index, docId, 'annotations')
-      return { summary, data: nextData }
+      return { summary, data: nextData, conflicts }
     })
   })
 
@@ -912,7 +950,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!targetWorkspaceId || !targetRelativePath) {
       return {
         opened: false,
-        reason: '未在当前工作区找到该 PDF 文件路径，请在文件树中直接点击打开。'
+        reason: t('未在当前工作区找到该 PDF 文件路径，请在文件树中直接点击打开。')
       }
     }
 
@@ -943,7 +981,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       return {
         opened: false,
-        reason: err instanceof Error ? err.message : '无法在编辑器中打开该文件'
+        reason: err instanceof Error ? err.message : t('无法在编辑器中打开该文件')
       }
     }
   })
@@ -958,7 +996,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         .replace(/\.pdf$/i, '')
         .replace(/[\\/:*?"<>|]+/g, '-')
       return {
-        markdown: exportAnnotationsToMarkdown(doc, data),
+        markdown: exportAnnotationsToMarkdown(doc, data, language()),
         suggestedName: `${baseName}-notes.md`
       }
     }
@@ -968,14 +1006,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     for (const doc of docs) {
       const data = await readDocData(doc.docId)
       if (data.annotations.length > 0 || data.bookmarks.length > 0 || doc.currentPage > 1) {
-        sections.push(exportAnnotationsToMarkdown(doc, data))
+        sections.push(exportAnnotationsToMarkdown(doc, data, language()))
       }
     }
     return {
       markdown:
         sections.length > 0
           ? sections.join('\n---\n\n')
-          : '# PDF 阅读笔记\n\n_暂无阅读进度与批注记录。_\n',
+          : '# PDF ' + t('阅读笔记') + '\n\n_' + t('暂无阅读进度与批注记录。') + '_\n',
       suggestedName: 'orca-pdf-reading-notes.md'
     }
   })
@@ -1077,13 +1115,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   // RPC 12: Append or insert a PDF excerpt under a heading in a workspace .md file
   registerHandler(
     'pdf.appendToMd',
-    async ({ workspaceId, relativePath, heading, createIfMissing, content }) => {
+    async ({ workspaceId, relativePath, heading, createIfMissing, content, previousContent }) => {
       const resolved = await resolveWorkspaceFsPath(workspaceId)
       if (!resolved.workspaceId || !resolved.wsPath) {
         return {
           written: false,
           relativePath,
-          reason: '当前工作区路径不可写（仅支持本地工作区）。'
+          reason: t('当前工作区路径不可写（仅支持本地工作区）。')
         }
       }
       const safe = resolveSafeMdPath(resolved.wsPath, relativePath)
@@ -1091,7 +1129,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return {
           written: false,
           relativePath,
-          reason: '无效的 Markdown 路径（必须位于当前工作区内）。'
+          reason: t('无效的 Markdown 路径（必须位于当前工作区内）。')
         }
       }
 
@@ -1107,13 +1145,13 @@ export default function activate(orca: OrcaWorkerApi): void {
                 written: false,
                 relativePath: safe.relPath,
                 workspaceId: resolved.workspaceId ?? undefined,
-                reason: '目标 Markdown 文件过大（超过 2MB），已跳过自动写入。'
+                reason: t('目标 Markdown 文件过大（超过 2MB），已跳过自动写入。')
               }
             }
             existing = await readFile(safe.absPath, 'utf8')
           }
-        } catch {
-          fileExists = false
+        } catch (err) {
+          if (fileExists || (err as { code?: string }).code !== 'ENOENT') throw err
         }
 
         if (!fileExists && !createIfMissing) {
@@ -1121,7 +1159,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             written: false,
             relativePath: safe.relPath,
             workspaceId: resolved.workspaceId ?? undefined,
-            reason: `文件不存在：${safe.relPath}`
+            reason: t('文件不存在：{0}', safe.relPath)
           }
         }
 
@@ -1131,8 +1169,19 @@ export default function activate(orca: OrcaWorkerApi): void {
           existing = `# ${defaultTitle}\n`
         }
 
-        const nextContent = insertMarkdownSnippet(existing, content, heading)
-        await writeFile(safe.absPath, nextContent, 'utf8')
+        try {
+          const nextContent = syncMarkdownExcerpt(existing, content,
+            text => createHash('sha256').update(text).digest('hex'), heading, previousContent, language())
+          if (nextContent !== existing || !fileExists) {
+            if (fileExists && await readFile(safe.absPath, 'utf8') !== existing) {
+              throw new Error(t('笔记文件已变化，请重试同步。'))
+            }
+            await writeFile(safe.absPath, nextContent, 'utf8')
+          }
+        } catch (err) {
+          return { written: false, relativePath: safe.relPath,
+            reason: err instanceof Error ? err.message : t('写入失败') }
+        }
         // Invalidate MD file cache if we created a new file so it appears immediately next time.
         if (!fileExists) {
           cachedMdScannedAt = 0
@@ -1155,7 +1204,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       : relativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
 
     if (!targetWorkspaceId || !safePath) {
-      return { opened: false, reason: '未找到目标 Markdown 文件或所属工作区。' }
+      return { opened: false, reason: t('未找到目标 Markdown 文件或所属工作区。') }
     }
     try {
       await orca.host.call('editor.open', {
@@ -1166,13 +1215,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch (err) {
       return {
         opened: false,
-        reason: err instanceof Error ? err.message : '无法打开该 Markdown 文件'
+        reason: err instanceof Error ? err.message : t('无法打开该 Markdown 文件')
       }
     }
   })
 
   // Command 1: Resume last-read PDF
   orca.commands.register('pdfReader.resumeLast', async () => {
+    await languageReady
     const ws = await refreshWorkspaceScan(false)
     const index = await readIndex()
     const candidates = Object.values(index.docs).sort((a, b) => b.lastReadAt - a.lastReadAt)
@@ -1211,7 +1261,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           path: matched.relativePath
         })
         const pct = computeProgressPercent(active)
-        return `已继续打开《${active.customTitle || active.fileName || active.title}》（第 ${active.currentPage}/${active.totalPages} 页 · ${pct}%）`
+        return t('已继续打开《{0}》（第 {1}/{2} 页 · {3}%）', active.customTitle || active.fileName || active.title, active.currentPage, active.totalPages, pct)
       }
     }
 
@@ -1221,10 +1271,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaceId: ws.workspaceId,
         path: first.relativePath
       })
-      return `已打开《${first.fileName}》`
+      return t('已打开《{0}》', first.fileName)
     }
 
-    return '当前工作区暂未找到可继续阅读的 PDF 文件。'
+    return t('当前工作区暂未找到可继续阅读的 PDF 文件。')
   })
 
   // Command 2: Rescan workspace PDFs
@@ -1234,8 +1284,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     await refreshStatusBar(index)
     notifyPanels(index, undefined, 'workspace')
     return ws.workspaceId
-      ? `已在工作区「${ws.workspaceName ?? ws.workspaceId}」扫描到 ${ws.pdfs.length} 个 PDF 文件`
-      : '当前未聚焦任何工作区。'
+      ? t('已在工作区「{0}」扫描到 {1} 个 PDF 文件', ws.workspaceName ?? ws.workspaceId, ws.pdfs.length)
+      : t('当前未聚焦任何工作区。')
   })
 
   // Event: Focused workspace changed

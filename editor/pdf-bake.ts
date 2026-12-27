@@ -1,3 +1,4 @@
+import { t } from './locale'
 // Idempotently writes plugin annotations as standard ISO 32000 PDF /Annots dictionaries
 // (/Highlight, /Underline, /StrikeOut, /Text, /Square, /Ink) with full support for intrinsic
 // page /Rotate and CropBox origins, plus in-memory stripping so PDF.js never double-renders
@@ -17,7 +18,8 @@ import {
   type NormalizedRect,
   type PdfAnnotation
 } from '../src/types'
-import { clamp, containsAsciiSequence, normalizeRotation, type PageRotation } from './coords'
+import { sanitizeAnnotation } from './validate'
+import { clamp, containsAsciiSequence, normalizeRotation, unrotatedToVisualPoint, type PageRotation } from './coords'
 
 const ORCA_ANNOT_PREFIX = 'orca:'
 
@@ -116,64 +118,118 @@ function readPdfStringText(obj: unknown): string | null {
   return null
 }
 
-function stripOrcaAnnotsInDoc(pdfDoc: PDFDocument): number {
-  const pages = pdfDoc.getPages()
-  const context = pdfDoc.context
-  const annotsKey = PDFName.of('Annots')
-  const nmKey = PDFName.of('NM')
-  let removedCount = 0
-
-  for (const page of pages) {
-    const rawAnnots = page.node.lookup(annotsKey)
-    if (rawAnnots instanceof PDFArray) {
-      for (let i = rawAnnots.size() - 1; i >= 0; i -= 1) {
-        const item = context.lookup(rawAnnots.get(i))
-        if (item instanceof PDFDict) {
-          const nmVal = readPdfStringText(context.lookup(item.get(nmKey)))
-          if (nmVal && nmVal.startsWith(ORCA_ANNOT_PREFIX)) {
-            rawAnnots.remove(i)
-            removedCount += 1
-          }
-        }
-      }
-    }
+// Read the standard PDF fields as well as optional Orca metadata. v1.2.0
+// wrote only the standard fields, so recovery cannot depend on the new keys.
+function readEmbedded(
+  item: PDFDict, id: string, page: number, box: PageBox
+): PdfAnnotation | null {
+  const field = (name: string) => item.lookup(PDFName.of(name))
+  const nums = (v: unknown) => v instanceof PDFArray
+    ? v.asArray().map(n => n instanceof PDFNumber ? n.asNumber() : NaN) : []
+  const point = (x: number, y: number) => unrotatedToVisualPoint({
+    x: (x - box.x) / box.width, y: 1 - (y - box.y) / box.height
+  }, box.rotation)
+  const rect = (values: number[]) => {
+    const points = []
+    for (let i = 0; i < values.length; i += 2) points.push(point(values[i], values[i + 1]))
+    const xs = points.map(p => p.x)
+    const ys = points.map(p => p.y)
+    const x = Math.min(...xs), y = Math.min(...ys)
+    return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }
   }
-  return removedCount
+  const rgb = nums(field('C'))
+  const color = Object.entries(ANNOTATION_COLORS).find(([, def]) =>
+    def.rgb.every((v, i) => Math.abs(rgb[i] - v) < 0.01)
+  )?.[0]
+  const subtype = field('Subtype')
+  if (!(subtype instanceof PDFName)) return null
+  const name = subtype.asString()
+  const created = field('OrcaCreated')
+  const updated = field('OrcaUpdated')
+  const base = {
+    id, page, color, comment: readPdfStringText(field('Contents')) ?? '',
+    createdAt: created instanceof PDFNumber ? created.asNumber() : 0,
+    updatedAt: updated instanceof PDFNumber ? updated.asNumber() : 0
+  }
+  const bounds = nums(field('Rect'))
+  if (bounds.length !== 4 || !bounds.every(Number.isFinite)) return null
+  if (name === '/Text') {
+    const anchor = nums(field('OrcaPoint'))
+    const pin = anchor.length === 2 ? { x: anchor[0], y: anchor[1] }
+      : point((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+    return sanitizeAnnotation({ ...base, point: pin, kind: 'note' }, 0)
+  }
+  if (name === '/Square') {
+    return sanitizeAnnotation({ ...base, rect: rect(bounds), kind: 'area' }, 0)
+  }
+  if (name === '/Ink') {
+    const strokes = field('InkList')
+    if (!(strokes instanceof PDFArray) || strokes.size() !== 1) return null
+    const pairs = nums(strokes.get(0))
+    if (pairs.length % 2 || !pairs.every(Number.isFinite)) return null
+    const points = []
+    for (let i = 0; i < pairs.length; i += 2) points.push(point(pairs[i], pairs[i + 1]))
+    const bs = field('BS')
+    const width = bs instanceof PDFDict ? bs.lookup(PDFName.of('W')) : null
+    const strokeWidth = width instanceof PDFNumber ? width.asNumber() : 2
+    return sanitizeAnnotation({ ...base, points, strokeWidth, kind: 'ink' }, 0)
+  }
+  if (!['/Highlight', '/Underline', '/StrikeOut'].includes(name)) return null
+  const quads = nums(field('QuadPoints'))
+  if (!quads.length || quads.length % 8 || !quads.every(Number.isFinite)) return null
+  const rects = []
+  for (let i = 0; i < quads.length; i += 8) rects.push(rect(quads.slice(i, i + 8)))
+  return sanitizeAnnotation({
+    ...base, rects, quote: readPdfStringText(field('OrcaQuote')) ?? '',
+    kind: name === '/Highlight' ? 'highlight' : name === '/Underline' ? 'underline' : 'strikethrough'
+  }, 0)
 }
 
-/**
- * Strips Orca-managed `/Annots` (NM starting with `"orca:"`) from an in-memory PDF copy used for
- * PDF.js canvas rendering, preventing double-rendering while keeping external annotations visible.
- */
-export async function stripOrcaAnnotationsForDisplay(
-  sourceBytes: Uint8Array
-): Promise<{ bytes: Uint8Array; strippedCount: number }> {
-  // Fast path: Orca saves uncompressed `/NM (orca:...)`; skip pdf-lib parsing if absent.
-  if (!containsAsciiSequence(sourceBytes, ORCA_ANNOT_PREFIX)) {
-    return { bytes: sourceBytes, strippedCount: 0 }
+// Never remove third-party, malformed or unsupported entries from the PDF.
+function extractOrcaAnnots(pdfDoc: PDFDocument, replace?: Set<string>): PdfAnnotation[] {
+  const recovered: PdfAnnotation[] = []
+  const seen = new Set<string>()
+  for (const [index, page] of pdfDoc.getPages().entries()) {
+    const entries = page.node.lookup(PDFName.of('Annots'))
+    if (!(entries instanceof PDFArray)) continue
+    const remove: number[] = []
+    for (let i = 0; i < entries.size(); i++) {
+      const item = pdfDoc.context.lookup(entries.get(i))
+      if (!(item instanceof PDFDict)) continue
+      const nm = readPdfStringText(item.lookup(PDFName.of('NM')))
+      if (!nm?.startsWith(ORCA_ANNOT_PREFIX)) continue
+      const id = nm.slice(ORCA_ANNOT_PREFIX.length)
+      if (!id || seen.has(id) || (replace && !replace.has(id))) continue
+      const ann = readEmbedded(item, id, index + 1, getPageBox(page))
+      if (!ann || ann.id !== id) continue
+      seen.add(id)
+      recovered.push(ann)
+      remove.push(i)
+    }
+    for (const i of remove.reverse()) entries.remove(i)
   }
+  return recovered
+}
+
+export async function stripOrcaAnnotationsForDisplay(sourceBytes: Uint8Array) {
+  const unchanged = { bytes: sourceBytes, strippedCount: 0, embedded: [] as PdfAnnotation[] }
+  if (!containsAsciiSequence(sourceBytes, ORCA_ANNOT_PREFIX)) return unchanged
   try {
-    const pdfDoc = await PDFDocument.load(sourceBytes, {
-      ignoreEncryption: true,
-      updateMetadata: false
-    })
-    if (pdfDoc.isEncrypted) {
-      return { bytes: sourceBytes, strippedCount: 0 }
-    }
-    const strippedCount = stripOrcaAnnotsInDoc(pdfDoc)
-    if (strippedCount === 0) {
-      return { bytes: sourceBytes, strippedCount: 0 }
-    }
+    const pdfDoc = await PDFDocument.load(sourceBytes, { ignoreEncryption: true, updateMetadata: false })
+    if (pdfDoc.isEncrypted) return unchanged
+    const embedded = extractOrcaAnnots(pdfDoc)
+    if (!embedded.length) return unchanged
     const bytes = await pdfDoc.save({ useObjectStreams: false })
-    return { bytes, strippedCount }
+    return { bytes, strippedCount: embedded.length, embedded }
   } catch {
-    return { bytes: sourceBytes, strippedCount: 0 }
+    return unchanged
   }
 }
 
 export async function bakeAnnotationsIntoPdf(
   sourceBytes: Uint8Array | ArrayBuffer,
-  annotations: readonly PdfAnnotation[]
+  annotations: readonly PdfAnnotation[],
+  deletedIds?: readonly string[]
 ): Promise<Uint8Array> {
   const input =
     sourceBytes instanceof Uint8Array ? sourceBytes : new Uint8Array(sourceBytes)
@@ -182,7 +238,7 @@ export async function bakeAnnotationsIntoPdf(
     updateMetadata: false
   })
   if (pdfDoc.isEncrypted) {
-    throw new Error('该 PDF 文件受加密保护，暂不支持直接写回原生批注；你的批注已安全保存在插件本地存储中。')
+    throw new Error(t('该 PDF 文件受加密保护，暂不支持直接写回原生批注；你的批注已安全保存在插件本地存储中。'))
   }
 
   const pages = pdfDoc.getPages()
@@ -191,7 +247,9 @@ export async function bakeAnnotationsIntoPdf(
 
   // Step 1: Strip existing Orca-managed /Annots (identified by /NM starting with "orca:")
   // so re-baking never duplicates or leaves stale deleted annotations.
-  stripOrcaAnnotsInDoc(pdfDoc)
+  extractOrcaAnnots(pdfDoc, deletedIds
+    ? new Set([...annotations.map(ann => ann.id), ...deletedIds])
+    : undefined)
 
   // Step 2: Write current annotations as standard PDF /Annots with full rotation & CropBox support.
   const nowPdfDate = PDFString.fromDate(new Date())
@@ -217,6 +275,9 @@ export async function bakeAnnotationsIntoPdf(
       Type: 'Annot',
       NM: PDFString.of(`${ORCA_ANNOT_PREFIX}${ann.id}`),
       C: [r, g, b],
+      OrcaCreated: ann.createdAt,
+      OrcaUpdated: ann.updatedAt,
+      ...('quote' in ann ? { OrcaQuote: PDFHexString.fromText(ann.quote) } : {}),
       F: 4, // Print flag so annotations render consistently across viewers
       M: nowPdfDate,
       T: PDFHexString.fromText('Orca PDF Reader')
@@ -275,7 +336,8 @@ export async function bakeAnnotationsIntoPdf(
         Subtype: 'Text',
         Name: 'Comment',
         Open: false,
-        Contents: PDFHexString.fromText(ann.comment.trim() || '批注'),
+        OrcaPoint: [ann.point.x, ann.point.y],
+        Contents: PDFHexString.fromText(ann.comment.trim()),
         Rect: [round2(llx), round2(lly), round2(llx + iconSize), round2(lly + iconSize)]
       })
     } else if (ann.kind === 'area') {

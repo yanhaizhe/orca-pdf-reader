@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "pdf-reader",
   "name": "PDF Reader & Annotator",
-  "version": "1.2.0",
-  "description": "在 Orca 中无缝阅读与批注 PDF：支持高亮、下划线、删除线、便签、区域框选与手绘画笔，批注支持 Markdown 编辑预览及关联工作区 .md 笔记页面，自动持久化精确阅读进度。",
+  "version": "1.3.1",
+  "description": "Read and annotate PDFs in Orca with Markdown notes, search, thumbnails and saved progress. 在 Orca 中阅读和批注 PDF，支持 Markdown 笔记、全文搜索、缩略图与进度同步。",
   "author": {
     "name": "yanhaizhe",
     "url": "https://github.com/yanhaizhe"
@@ -33,7 +33,7 @@
     "panels": [
       {
         "id": "pdf-library",
-        "title": "PDF 书架与笔记",
+        "title": "PDF 书架与笔记 / Library & Notes",
         "icon": "book",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -44,19 +44,19 @@
         "id": "reading-progress",
         "icon": "book",
         "text": "PDF",
-        "tooltip": "点击继续阅读上次打开的 PDF",
+        "tooltip": "继续阅读 / Resume reading",
         "command": "pdfReader.resumeLast"
       }
     ],
     "commands": [
       {
         "id": "pdfReader.resumeLast",
-        "title": "PDF Reader: 继续阅读上次的 PDF",
+        "title": "PDF Reader: 继续阅读上次的 PDF / Resume last PDF",
         "when": "workspace"
       },
       {
         "id": "pdfReader.scanWorkspace",
-        "title": "PDF Reader: 扫描当前工作区 PDF 文件",
+        "title": "PDF Reader: 扫描工作区 / Scan workspace PDFs",
         "when": "workspace"
       }
     ],
@@ -67,36 +67,45 @@
     ],
     "settings": [
       {
+        "key": "language",
+        "title": "界面语言 / Language",
+        "description": "控制阅读器、书架与导出笔记的语言。 Language for the reader, library and exported notes.",
+        "type": "string",
+        "enum": ["auto", "zh-CN", "en"],
+        "enumLabels": ["跟随 Orca / Follow Orca", "简体中文", "English"],
+        "default": "auto"
+      },
+      {
         "key": "defaultZoom",
-        "title": "默认缩放模式",
-        "description": "首次打开 PDF 文档时的页面缩放方式。",
+        "title": "默认缩放模式 / Default zoom",
+        "description": "首次打开 PDF 文档时的页面缩放方式。 Zoom for newly opened PDFs.",
         "type": "string",
         "enum": ["fit-width", "fit-page", "100", "125", "150"],
-        "enumLabels": ["适应页宽", "适应整页", "100%", "125%", "150%"],
+        "enumLabels": ["适应页宽 / Fit width", "适应整页 / Fit page", "100%", "125%", "150%"],
         "default": "fit-width"
       },
       {
         "key": "readingTheme",
-        "title": "默认阅读主题",
-        "description": "PDF 页面渲染色调（支持护眼羊皮纸与深色反色阅读）。",
+        "title": "默认阅读主题 / Page theme",
+        "description": "PDF 页面渲染色调（支持护眼羊皮纸与深色反色阅读）。 Default page colors.",
         "type": "string",
         "enum": ["auto", "original", "sepia", "dark"],
-        "enumLabels": ["跟随 Orca 主题", "原色白底", "护眼羊皮纸", "深色反色模式"],
+        "enumLabels": ["跟随 Orca 主题 / Follow Orca", "原色白底 / Original", "护眼羊皮纸 / Sepia", "深色反色模式 / Dark"],
         "default": "original"
       },
       {
         "key": "defaultHighlightColor",
-        "title": "默认批注颜色",
-        "description": "新建高亮、便签、框选与画笔批注时的默认颜色。",
+        "title": "默认批注颜色 / Annotation color",
+        "description": "新建高亮、便签、框选与画笔批注时的默认颜色。 Default color for new annotations.",
         "type": "string",
         "enum": ["yellow", "green", "blue", "pink", "purple"],
-        "enumLabels": ["琥珀黄", "薄荷绿", "天空蓝", "珊瑚粉", "薰衣草紫"],
+        "enumLabels": ["琥珀黄 / Amber", "薄荷绿 / Mint", "天空蓝 / Blue", "珊瑚粉 / Coral", "薰衣草紫 / Lavender"],
         "default": "yellow"
       },
       {
         "key": "autoRestoreProgress",
-        "title": "自动恢复阅读进度",
-        "description": "重新打开读过的 PDF 时，自动跳转到上次停留的页码与精确滚动位置。",
+        "title": "自动恢复阅读进度 / Restore progress",
+        "description": "重新打开读过的 PDF 时，自动跳转到上次停留的页码与精确滚动位置。 Resume at the last page and scroll position.",
         "type": "boolean",
         "default": true
       }

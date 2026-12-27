@@ -18,6 +18,8 @@
             ☰ 侧栏
           </button>
           <div class="toolbar-divider"></div>
+          <button id="btn-back" class="tb-btn nav-arrow" type="button" title="返回上一处 (Alt+←)" aria-label="返回上一处" disabled>←</button>
+          <button id="btn-forward" class="tb-btn nav-arrow" type="button" title="前往下一处 (Alt+→)" aria-label="前往下一处" disabled>→</button>
           <button id="btn-prev-page" class="tb-btn" type="button" title="上一页 (← / PageUp)">◀</button>
           <input
             id="input-page"
@@ -89,6 +91,12 @@
           </select>
           <button id="btn-zoom-in" class="tb-btn" type="button" title="放大 (Cmd/Ctrl+=)">+</button>
           <button id="btn-rotate" class="tb-btn" type="button" title="顺时针旋转 90°">↻</button>
+          <button id="btn-immersive" class="tb-btn" type="button" title="沉浸阅读 (I)">沉浸</button>
+          <select id="select-language" class="zoom-select language-select" title="界面语言" aria-label="界面语言">
+            <option value="auto">跟随 Orca</option>
+            <option value="zh-CN">简体中文</option>
+            <option value="en">English</option>
+          </select>
           <button id="btn-theme" class="tb-btn" type="button" title="切换阅读纸张主题（原稿 / 羊皮纸 / 深色）">
             原色
           </button>
@@ -133,6 +141,11 @@
         </div>
       </header>
 
+      <div class="reading-controls" hidden id="reading-controls">
+        <span id="reading-page"></span>
+        <button id="btn-fullscreen" type="button" class="tb-btn" hidden>全屏</button>
+        <button id="btn-exit-immersive" type="button" class="tb-btn" title="退出沉浸阅读 (Esc)">退出沉浸</button>
+      </div>
       <div id="search-bar" class="search-bar" hidden>
         <input
           id="input-search"
@@ -144,6 +157,7 @@
         <button id="btn-search-prev" class="tb-btn" type="button" title="上一个匹配 (Shift+Enter)">▲</button>
         <button id="btn-search-next" class="tb-btn" type="button" title="下一个匹配 (Enter)">▼</button>
         <span id="search-status" class="search-status">输入关键词</span>
+        <button id="btn-show-results" class="tb-btn" type="button" aria-controls="side-drawer">结果列表</button>
         <button id="btn-search-close" class="tb-btn" type="button" title="关闭搜索 (Esc)">✕</button>
       </div>
 
@@ -151,12 +165,19 @@
         <aside id="side-drawer" class="side-drawer" hidden>
           <div class="drawer-tabs" role="tablist">
             <button class="drawer-tab active" type="button" data-drawer-tab="outline">目录</button>
+            <button class="drawer-tab" type="button" data-drawer-tab="thumbnails">缩略图</button>
             <button id="tab-btn-annots" class="drawer-tab" type="button" data-drawer-tab="annotations">
               批注 (0)
             </button>
             <button id="tab-btn-bookmarks" class="drawer-tab" type="button" data-drawer-tab="bookmarks">
               书签 (0)
             </button>
+            <button class="drawer-tab" type="button" data-drawer-tab="results">结果</button>
+          </div>
+          <div id="drawer-outline-row" class="drawer-toolbar" hidden>
+            <input id="input-outline" class="drawer-filter-input" type="search" placeholder="搜索章节…" aria-label="搜索章节" />
+            <button id="btn-outline-fold" class="mini-btn" type="button">全部折叠</button>
+            <button id="btn-outline-current" class="mini-btn" type="button" title="定位到当前章节">定位</button>
           </div>
           <div id="drawer-filter-row" class="drawer-toolbar" hidden>
             <input
@@ -302,6 +323,17 @@
         </div>
       </div>
 
+      <dialog id="import-dialog" aria-labelledby="import-title">
+        <form method="dialog">
+          <strong id="import-title">合并批注与书签</strong>
+          <p id="import-details"></p>
+          <label id="import-overwrite-row"><input id="import-overwrite" type="checkbox" /> 用备份替换冲突项（默认保留当前记录）</label>
+          <div class="note-modal-footer">
+            <button class="tb-btn" value="cancel" autofocus>取消</button>
+            <button class="tb-btn primary-action" value="merge">确认合并</button>
+          </div>
+        </form>
+      </dialog>
       <div id="toast-banner" class="toast-banner" hidden>
         <span id="toast-text"></span>
         <button id="toast-action" class="mini-btn" type="button" hidden></button>

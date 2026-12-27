@@ -122,7 +122,7 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
     }
   })
 
-  view = await mount(panelModule, { host })
+  view = await mount(panelModule, { host, locale: 'zh-CN' })
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
@@ -181,5 +181,28 @@ test('renders reading progress, opens PDF at saved offset, and jumps to annotati
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('follows the host locale and switches the library language in place', async () => {
+  const host = mockHost({
+    capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write'],
+    requests: {
+      'pdf.getSnapshot': () => ({
+        workspaceId: null,
+        workspaceName: null,
+        index: { version: 1, lastActiveDocId: null, pendingJump: null, docs: {} },
+        workspacePdfs: [],
+        recentAnnotations: []
+      })
+    }
+  })
+  view = await mount(panelModule, { host, locale: 'en-US' })
+  await view.select({ label: 'PDF library tabs' }, 'notes')
+  await view.select({ label: 'Interface language' }, 'zh-CN')
+  await view.select({ label: 'PDF 管理标签页' }, 'progress')
+  await view.select({ label: '界面语言' }, 'auto')
+  await view.select({ label: 'PDF library tabs' }, 'notes')
+  assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })

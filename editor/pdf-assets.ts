@@ -1,3 +1,5 @@
+import { t } from './locale'
+
 // Pure-Web asset loaders for base64-encoded PDF.js CMap and standard font `.txt` files.
 // Runs inside Orca's isolated frame without Node.js built-ins or external network access.
 
@@ -5,7 +7,7 @@ const SAFE_ASSET_NAME = /^[A-Za-z0-9._-]+$/
 
 function assertSafeAssetName(name: string, label: string): void {
   if (!name || name.includes('..') || !SAFE_ASSET_NAME.test(name)) {
-    throw new Error(`Invalid ${label} name: ${name}`)
+    throw new Error(t('{0} 文件名无效：{1}', label, name))
   }
 }
 
@@ -33,15 +35,13 @@ export class TextEncodedCMapReaderFactory {
 
   async fetch({ name }: { name: string }): Promise<{ cMapData: Uint8Array; isCompressed: boolean }> {
     if (!this.baseUrl) {
-      throw new Error('Ensure that the `cMapUrl` and `cMapPacked` API parameters are provided.')
+      throw new Error(t('请设置 cMapUrl 和 cMapPacked 参数。'))
     }
     assertSafeAssetName(name, 'CMap')
     const url = `${this.baseUrl}${name}${this.isCompressed ? '.bcmap.txt' : '.txt'}`
     const response = await fetch(url)
     if (!response.ok) {
-      throw new Error(
-        `Unable to load ${this.isCompressed ? 'binary ' : ''}CMap at: ${url} (HTTP ${response.status})`
-      )
+      throw new Error(t('无法加载 CMap 文件 {0}（HTTP {1}）', url, response.status))
     }
     const cMapData = decodeBase64ToBytes(await response.text())
     return { cMapData, isCompressed: this.isCompressed }
@@ -57,13 +57,13 @@ export class TextEncodedStandardFontDataFactory {
 
   async fetch({ filename }: { filename: string }): Promise<Uint8Array> {
     if (!this.baseUrl) {
-      throw new Error('Ensure that the `standardFontDataUrl` API parameter is provided.')
+      throw new Error(t('请设置 standardFontDataUrl 参数。'))
     }
-    assertSafeAssetName(filename, 'standard font')
+    assertSafeAssetName(filename, t('标准字体'))
     const url = `${this.baseUrl}${filename}.txt`
     const response = await fetch(url)
     if (!response.ok) {
-      throw new Error(`Unable to load font data at: ${url} (HTTP ${response.status})`)
+      throw new Error(t('无法加载字体文件 {0}（HTTP {1}）', url, response.status))
     }
     return decodeBase64ToBytes(await response.text())
   }

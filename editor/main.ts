@@ -1,3 +1,5 @@
+import { bindEditorLanguage, language, t } from './locale'
+import { languageSetting, resolveLanguage, type LanguageSetting } from '../src/i18n'
 // Custom editor entry for .pdf files: virtualized PDF.js rendering, selectable text layer,
 // 6 annotation tools (highlight, underline, strikethrough, sticky note, area box, freehand ink),
 // undo/redo, outline/bookmarks/annotations drawer, full-text search, reading progress persistence,
@@ -17,6 +19,7 @@ import {
 import {
   ANNOTATION_COLORS,
   annotationKindLabel,
+  colorLabelFor,
   cleanJson,
   computeProgressPercent,
   docStorageKey,
@@ -24,6 +27,7 @@ import {
   parseDocAnnotations,
   type AnnotationColor,
   type AreaAnnotation,
+  type DocAnnotationsData,
   type DocSummary,
   type InkAnnotation,
   type MdHeadingItem,
@@ -39,6 +43,7 @@ import {
   type WorkspaceMdFile,
   type ZoomMode
 } from '../src/types'
+import { diffDoc, equalRecords, mergeDocChanges } from '../src/changes'
 import { formatAnnotationExcerptForMd } from '../src/md-utils'
 import {
   clamp,
@@ -73,6 +78,8 @@ import {
   sha256HexFromBytes,
   type BytesEditorController
 } from './sync'
+import { JumpHistory, activeChapter, visibleChapters, type OutlineEntry } from './navigation'
+import { createThumbnails } from './thumbnails'
 import { parseImportedAnnotationsJson } from './validate'
 
 GlobalWorkerOptions.workerSrc = new URL('../vendor/pdfjs/pdf.worker.mjs', import.meta.url).href
@@ -94,11 +101,7 @@ interface PageSlotState {
   renderedKey: string | null
 }
 
-interface ResolvedOutlineItem {
-  title: string
-  page: number | null
-  depth: number
-}
+type DrawerTab = 'outline' | 'thumbnails' | 'annotations' | 'bookmarks' | 'results'
 
 interface PendingSelectionDraft {
   page: number
@@ -109,7 +112,7 @@ interface PendingSelectionDraft {
 const $ = <T extends HTMLElement>(id: string): T => {
   const el = document.getElementById(id)
   if (!el) {
-    throw new Error(`Missing DOM element #${id}`)
+    throw new Error(t('缺少界面元素 #{0}。', id))
   }
   return el as T
 }
@@ -117,6 +120,14 @@ const $ = <T extends HTMLElement>(id: string): T => {
 const shellEl = $<HTMLDivElement>('reader-shell')
 const topProgressFillEl = $<HTMLDivElement>('top-progress-fill')
 const btnToggleDrawer = $<HTMLButtonElement>('btn-toggle-drawer')
+const btnBack = $<HTMLButtonElement>('btn-back')
+const btnForward = $<HTMLButtonElement>('btn-forward')
+const btnFullscreen = $<HTMLButtonElement>('btn-fullscreen')
+const readingControls = $('reading-controls')
+const readingPage = $('reading-page')
+const inputOutline = $<HTMLInputElement>('input-outline')
+const btnFold = $<HTMLButtonElement>('btn-outline-fold')
+const btnShowResults = $<HTMLButtonElement>('btn-show-results')
 const btnPrevPage = $<HTMLButtonElement>('btn-prev-page')
 const btnNextPage = $<HTMLButtonElement>('btn-next-page')
 const inputPage = $<HTMLInputElement>('input-page')
@@ -124,6 +135,9 @@ const labelTotalPages = $<HTMLSpanElement>('label-total-pages')
 const btnBookmark = $<HTMLButtonElement>('btn-bookmark')
 const badgeProgress = $<HTMLSpanElement>('badge-progress')
 
+const selectLanguage = $<HTMLSelectElement>('select-language')
+const applyLanguage = bindEditorLanguage(shellEl)
+let preference: LanguageSetting = 'auto'
 const selectInkWidth = $<HTMLSelectElement>('select-ink-width')
 const toolbarColorsEl = $<HTMLDivElement>('toolbar-colors')
 const btnUndo = $<HTMLButtonElement>('btn-undo')
@@ -218,8 +232,12 @@ let docSummary: DocSummary | null = null
 
 let annotations: PdfAnnotation[] = []
 let bookmarks: PdfBookmark[] = []
-const undoStack: PdfAnnotation[][] = []
-const redoStack: PdfAnnotation[][] = []
+type Snapshot = Pick<DocAnnotationsData, 'annotations' | 'bookmarks'>
+const undoStack: Snapshot[] = []
+const redoStack: Snapshot[] = []
+let savedData: DocAnnotationsData | null = null
+let saving: Promise<boolean> | null = null
+let refreshRequested = false
 
 let pageSlots: PageSlotState[] = []
 let pageObserver: IntersectionObserver | null = null
@@ -236,13 +254,18 @@ let readingThemeSetting: ReadingTheme = 'original'
 let autoRestoreEnabled = true
 let hasPendingPdfDiskSave = false
 let isExternalReloadPending = false
-let lastLocalStorageWriteAt = 0
 
 let currentPage = 1
 let currentScrollRatio = 0
 let drawerOpen = false
-let activeDrawerTab: 'outline' | 'annotations' | 'bookmarks' = 'outline'
-let outlineItems: ResolvedOutlineItem[] = []
+let activeDrawerTab: DrawerTab = 'outline'
+let jumpHistory = new JumpHistory()
+let thumbnails: ReturnType<typeof createThumbnails> | null = null
+let outlineItems: OutlineEntry[] = []
+const collapsedChapters = new Set<number>()
+let lastChapter = -1
+let immersive = false
+let beforeSearch: { open: boolean; tab: DrawerTab } | null = null
 
 let pendingSelection: PendingSelectionDraft | null = null
 let editingAnnotationId: string | null = null
@@ -259,7 +282,12 @@ let mdFilesLoaded = false
 let mdHeadingsSeq = 0
 let mdHeadingsTimer: ReturnType<typeof setTimeout> | null = null
 
-let searchMatches: SearchMatch[] = []
+const searchMatches: SearchMatch[] = []
+const hitsByPage = new Map<number, SearchMatch[]>()
+let searchInProgress = false
+let resultStart = 0
+const RESULTS_PER_PAGE = 80
+let failedSearchPages = 0
 let activeSearchIndex = -1
 let searchSequence = 0
 const pageTextIndexCache = new Map<number, PageTextIndex>()
@@ -298,13 +326,13 @@ function openExternalUrl(url: string): void {
   if (orca.shell && typeof orca.shell.openExternal === 'function') {
     void orca.shell.openExternal(url)
   } else {
-    showToast(`外部链接：${url}`)
+    showToast(t('外部链接：{0}', url))
   }
 }
 
 async function openWorkspaceMdFile(link: MdLinkRef): Promise<void> {
   if (!orca.plugin || typeof orca.plugin.request !== 'function') {
-    showToast('当前环境无法打开工作区 Markdown 文件。')
+    showToast(t('当前环境无法打开工作区 Markdown 文件。'))
     return
   }
   try {
@@ -319,7 +347,7 @@ async function openWorkspaceMdFile(link: MdLinkRef): Promise<void> {
       showToast(res.reason)
     }
   } catch (err) {
-    showToast(`打开 MD 失败：${err instanceof Error ? err.message : String(err)}`)
+    showToast(t('打开 MD 失败：{0}', err instanceof Error ? err.message : String(err)))
   }
 }
 
@@ -370,12 +398,12 @@ function applyReadingThemeUI(): void {
   const effective = resolveEffectiveReadingTheme()
   pagesStageEl.dataset.readingTheme = effective
   const labels: Record<ReadingTheme, string> = {
-    auto: '自动',
-    original: '原色',
-    sepia: '羊皮纸',
-    dark: '深色'
+    auto: t('自动'),
+    original: t('原色'),
+    sepia: t('羊皮纸'),
+    dark: t('深色')
   }
-  btnTheme.textContent = labels[readingThemeSetting] ?? '原色'
+  btnTheme.textContent = labels[readingThemeSetting] ?? t('原色')
 }
 
 function renderColorSwatches(
@@ -390,8 +418,9 @@ function renderColorSwatches(
     btn.type = 'button'
     btn.className = `color-dot${color === selected ? ' selected' : ''}`
     btn.style.background = def.hex
-    btn.title = def.label
-    btn.setAttribute('aria-label', def.label)
+    btn.dataset.color = color
+    btn.title = colorLabelFor(color, language)
+    btn.setAttribute('aria-label', btn.title)
     btn.addEventListener('mousedown', (e) => {
       e.preventDefault()
     })
@@ -407,12 +436,12 @@ function setSaveIndicator(state: 'saved' | 'saving' | 'error', detail?: string):
   saveStatusPill.classList.remove('saved', 'saving', 'error')
   saveStatusPill.classList.add(state)
   if (state === 'saving') {
-    saveStatusPill.textContent = '⟳ 保存中…'
+    saveStatusPill.textContent = t('⟳ 保存中…')
   } else if (state === 'error') {
-    saveStatusPill.textContent = detail || '⚠ 保存失败（点击重试）'
+    saveStatusPill.textContent = detail || t('⚠ 保存失败（点击重试）')
   } else {
     saveStatusPill.textContent =
-      annotations.length > 0 ? `✓ 已保存 (${annotations.length})` : '✓ 已自动保存'
+      annotations.length > 0 ? t('✓ 已保存 ({0})', annotations.length) : t('✓ 已自动保存')
   }
 }
 
@@ -431,7 +460,7 @@ function setActiveTool(tool: ReaderTool): void {
   activeTool = tool
   shellEl.dataset.tool = tool
   selectInkWidth.hidden = tool !== 'ink'
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('button[data-tool]')) {
     btn.classList.toggle('active', btn.dataset.tool === tool)
   }
   hideSelectionPopover()
@@ -444,8 +473,96 @@ selectInkWidth.addEventListener('change', () => {
   }
 })
 
-function cloneAnnotations(list: readonly PdfAnnotation[]): PdfAnnotation[] {
-  return JSON.parse(JSON.stringify(list)) as PdfAnnotation[]
+function snapshot(): Snapshot {
+  return cleanJson({ annotations, bookmarks })
+}
+
+function redrawRecords(): void {
+  for (const slot of pageSlots) renderAnnotationsOnSlot(slot)
+  updateProgressUI()
+  updateUndoRedoButtons()
+  if (drawerOpen && (activeDrawerTab === 'annotations' || activeDrawerTab === 'bookmarks')) {
+    renderDrawerContent()
+  }
+}
+
+function applyRemote(data: DocAnnotationsData): void {
+  savedData = data
+  const local = cleanJson(data)
+  annotations = local.annotations
+  bookmarks = local.bookmarks
+  // Old snapshots don't include the other tab's changes. Never undo those.
+  undoStack.length = redoStack.length = 0
+  redrawRecords()
+}
+
+async function refreshRecords(): Promise<void> {
+  const base = savedData
+  if (!base || !refreshRequested || saving || editingAnnotationId || !orca.storage) return
+  refreshRequested = false
+  const raw = await orca.storage.get(docStorageKey(base.docId)).catch(() => null)
+  if (!raw || base !== savedData) return
+  if (saving || editingAnnotationId) {
+    refreshRequested = true
+    return
+  }
+  const next = parseDocAnnotations(base.docId, raw)
+  if ((next.revision ?? 0) <= (base.revision ?? 0)) return
+  if (equalRecords(base.annotations, next.annotations) && equalRecords(base.bookmarks, next.bookmarks)) {
+    savedData = next
+    return
+  }
+  if (!equalRecords(base.annotations, annotations) || !equalRecords(base.bookmarks, bookmarks)) return
+  applyRemote(next)
+  setSaveIndicator('saved')
+}
+
+async function flushRecords(): Promise<boolean> {
+  setSaveIndicator('saving')
+  let hadConflict = false
+  try {
+    while (savedData) {
+      const base: DocAnnotationsData = savedData
+      const sent = { docId: base.docId, ...snapshot() }
+      const res = await persistDocAnnotations(base.docId, sent.annotations, sent.bookmarks, base)
+      if (base !== savedData) return false
+      if (res.summary) docSummary = res.summary
+      const pending = diffDoc(sent, { docId: base.docId, annotations, bookmarks })
+      const changed = pending.annotations.length || pending.bookmarks.length
+      // Map insertion order may change when undoing a deletion. Only real
+      // content changes should invalidate this tab's undo/redo history.
+      const remote = diffDoc(sent, res.data)
+      if (remote.annotations.length || remote.bookmarks.length) {
+        const rebased = mergeDocChanges(res.data, pending)
+        applyRemote(rebased.data)
+        if (res.conflicts || rebased.conflicts) {
+          hadConflict = true
+        }
+      }
+      savedData = res.data
+      if (!changed) break
+    }
+    setSaveIndicator('saved')
+    if (hadConflict) {
+      showToast(t('检测到同时编辑，已保存冲突内容。请在侧栏核对后再写回 PDF。'), { durationMs: 7000 })
+    }
+    return !hadConflict
+  } catch (err) {
+    setSaveIndicator('error')
+    showToast(t('保存失败：{0}', err instanceof Error ? err.message : String(err)))
+    return false
+  }
+}
+
+function saveRecords(): Promise<boolean> {
+  if (!savedData) return Promise.resolve(false)
+  if (!saving) {
+    saving = flushRecords().finally(() => {
+      saving = null
+      void refreshRecords()
+    })
+  }
+  return saving
 }
 
 function updateUndoRedoButtons(): void {
@@ -454,7 +571,7 @@ function updateUndoRedoButtons(): void {
 }
 
 function pushUndoSnapshot(): void {
-  undoStack.push(cloneAnnotations(annotations))
+  undoStack.push(snapshot())
   if (undoStack.length > 40) {
     undoStack.shift()
   }
@@ -463,7 +580,7 @@ function pushUndoSnapshot(): void {
 }
 
 async function commitAnnotationsChange(affectedPages?: Iterable<number>): Promise<boolean> {
-  tabBtnAnnots.textContent = `批注 (${annotations.length})`
+  tabBtnAnnots.textContent = t('批注 ({0})', annotations.length)
   if (affectedPages) {
     for (const p of affectedPages) {
       const slot = pageSlots[p - 1]
@@ -483,20 +600,7 @@ async function commitAnnotationsChange(affectedPages?: Iterable<number>): Promis
     return false
   }
   docSummary.annotationCount = annotations.length
-  setSaveIndicator('saving')
-  lastLocalStorageWriteAt = Date.now()
-  try {
-    const res = await persistDocAnnotations(docSummary.docId, annotations, undefined)
-    if (res?.summary) {
-      docSummary = res.summary
-    }
-    setSaveIndicator('saved')
-    return true
-  } catch (err) {
-    setSaveIndicator('error')
-    showToast(`批注保存失败：${err instanceof Error ? err.message : String(err)}`)
-    return false
-  }
+  return saveRecords()
 }
 
 async function performUndo(): Promise<void> {
@@ -504,11 +608,13 @@ async function performUndo(): Promise<void> {
   if (!prev) {
     return
   }
-  redoStack.push(cloneAnnotations(annotations))
-  annotations = prev
+  redoStack.push(snapshot())
+  annotations = prev.annotations
+  bookmarks = prev.bookmarks
+  updateProgressUI()
+  if (drawerOpen && activeDrawerTab === 'bookmarks') renderDrawerContent()
   updateUndoRedoButtons()
-  await commitAnnotationsChange()
-  showToast('已撤销上一步批注')
+  if (await commitAnnotationsChange()) showToast(t('已撤销上一步操作'))
 }
 
 async function performRedo(): Promise<void> {
@@ -516,15 +622,20 @@ async function performRedo(): Promise<void> {
   if (!next) {
     return
   }
-  undoStack.push(cloneAnnotations(annotations))
-  annotations = next
+  undoStack.push(snapshot())
+  annotations = next.annotations
+  bookmarks = next.bookmarks
+  updateProgressUI()
+  if (drawerOpen && activeDrawerTab === 'bookmarks') renderDrawerContent()
   updateUndoRedoButtons()
-  await commitAnnotationsChange()
-  showToast('已重做批注')
+  if (await commitAnnotationsChange()) showToast(t('已重做上一步操作'))
 }
 
 function updateProgressUI(): void {
   const total = pdfDoc?.numPages ?? 1
+  readingPage.textContent = currentPage + ' / ' + total
+  thumbnails?.select(currentPage)
+  if (!immersive && drawerOpen && activeDrawerTab === 'outline') followChapter()
   inputPage.value = String(currentPage)
   inputPage.max = String(total)
   labelTotalPages.textContent = `/ ${total}`
@@ -540,22 +651,22 @@ function updateProgressUI(): void {
   topProgressFillEl.style.width = `${pct}%`
 
   const isBookmarked = bookmarks.some((b) => b.page === currentPage)
-  btnBookmark.textContent = isBookmarked ? '★ 已签' : '☆ 书签'
+  btnBookmark.textContent = isBookmarked ? t('★ 已签') : t('☆ 书签')
   btnBookmark.classList.toggle('active', isBookmarked)
-  tabBtnBookmarks.textContent = `书签 (${bookmarks.length})`
-  tabBtnAnnots.textContent = `批注 (${annotations.length})`
+  tabBtnBookmarks.textContent = t('书签 ({0})', bookmarks.length)
+  tabBtnAnnots.textContent = t('批注 ({0})', annotations.length)
 }
 
 function computeTargetScale(baseWidth: number, baseHeight: number): number {
-  const availW = Math.max(240, viewportScrollEl.clientWidth - 44)
-  const availH = Math.max(240, viewportScrollEl.clientHeight - 44)
+  const availW = Math.max(64, viewportScrollEl.clientWidth - 44)
+  const availH = Math.max(64, viewportScrollEl.clientHeight - 44)
   if (zoomMode === 'fit-width') {
-    return clamp(availW / Math.max(1, baseWidth), 0.35, 3.5)
+    return clamp(availW / Math.max(1, baseWidth), 0.05, 3.5)
   }
   if (zoomMode === 'fit-page') {
     return clamp(
       Math.min(availW / Math.max(1, baseWidth), availH / Math.max(1, baseHeight)),
-      0.3,
+      0.05,
       3.5
     )
   }
@@ -633,17 +744,19 @@ function renderAnnotationsOnSlot(slot: PageSlotState): void {
         }
 
         const linkSuffix = ann.linkedMd?.relativePath
-          ? `\n🔗 关联 MD：${ann.linkedMd.relativePath}${ann.linkedMd.heading ? ` (§ ${ann.linkedMd.heading})` : ''}`
+          ? '\n' + t('🔗 关联 MD：{0}', ann.linkedMd.relativePath) +
+            (ann.linkedMd.heading ? ' (§ ' + ann.linkedMd.heading + ')' : '')
           : ''
+        const kind = annotationKindLabel(ann.kind, language)
         if (ann.comment.trim()) {
-          box.title = `${annotationKindLabel(ann.kind)}：${ann.comment.trim()}${linkSuffix}`
+          box.title = t('{0}：{1}', kind, ann.comment.trim()) + linkSuffix
           if (idx === ann.rects.length - 1) {
             const dot = document.createElement('span')
             dot.className = 'annot-has-comment-dot'
             box.appendChild(dot)
           }
         } else {
-          box.title = `${annotationKindLabel(ann.kind)}（点击添加 Markdown 备注或关联 MD）${linkSuffix}`
+          box.title = t('{0}（点击添加 Markdown 备注或关联 MD）', kind) + linkSuffix
         }
         if (ann.linkedMd?.relativePath && idx === ann.rects.length - 1) {
           const linkDot = document.createElement('span')
@@ -670,8 +783,8 @@ function renderAnnotationsOnSlot(slot: PageSlotState): void {
       pin.textContent = ann.linkedMd?.relativePath ? '🔗' : '✦'
       const linkSuffix = ann.linkedMd?.relativePath ? `\n🔗 ${ann.linkedMd.relativePath}` : ''
       pin.title = ann.comment.trim()
-        ? `便签：${ann.comment.trim()}${linkSuffix}`
-        : `点击编辑便签${linkSuffix}`
+        ? t('便签：{0}', ann.comment.trim()) + linkSuffix
+        : t('点击编辑便签') + linkSuffix
       pin.addEventListener('click', (e) => {
         e.stopPropagation()
         openAnnotationModal(ann.id, false)
@@ -690,8 +803,8 @@ function renderAnnotationsOnSlot(slot: PageSlotState): void {
       box.style.background = colorDef.fillRgba.replace(/0\.\d+\)$/, '0.16)')
       const linkSuffix = ann.linkedMd?.relativePath ? `\n🔗 ${ann.linkedMd.relativePath}` : ''
       box.title = ann.comment.trim()
-        ? `区域批注：${ann.comment.trim()}${linkSuffix}`
-        : `区域框选（点击添加说明）${linkSuffix}`
+        ? t('区域批注：{0}', ann.comment.trim()) + linkSuffix
+        : t('区域框选（点击添加说明）') + linkSuffix
       if (ann.comment.trim()) {
         const dot = document.createElement('span')
         dot.className = 'annot-has-comment-dot'
@@ -738,14 +851,11 @@ function renderAnnotationsOnSlot(slot: PageSlotState): void {
 
 function renderSearchHitsOnSlot(slot: PageSlotState): void {
   slot.searchLayerEl.replaceChildren()
-  if (searchMatches.length === 0) {
-    return
-  }
-  searchMatches.forEach((match, idx) => {
-    if (match.page !== slot.pageNumber) {
-      return
-    }
-    const isCurrent = idx === activeSearchIndex
+  if (!slot.canvasEl) return
+  const hits = hitsByPage.get(slot.pageNumber)
+  if (!hits) return
+  hits.forEach(match => {
+    const isCurrent = match === searchMatches[activeSearchIndex]
     for (const r of match.rects) {
       const vr = transformRect(r, unrotatedToVisualPoint, extraRotation)
       const hit = document.createElement('div')
@@ -779,6 +889,7 @@ function releaseSlotCanvas(slot: PageSlotState): void {
     slot.textLayerEl = null
   }
   slot.linkLayerEl.replaceChildren()
+  slot.searchLayerEl.replaceChildren()
   slot.renderedKey = null
 }
 
@@ -858,26 +969,26 @@ async function renderLinksOnSlot(
 
       if (hasSafeExternal && externalUrl) {
         linkEl.href = externalUrl
-        linkEl.title = `打开链接：${externalUrl}`
+        linkEl.title = t('打开链接：{0}', externalUrl)
         linkEl.addEventListener('click', (e) => {
           e.preventDefault()
           e.stopPropagation()
           if (orca.shell && typeof orca.shell.openExternal === 'function') {
             void orca.shell.openExternal(externalUrl)
           } else {
-            showToast(`外部链接：${externalUrl}`)
+            showToast(t('外部链接：{0}', externalUrl))
           }
         })
       } else if (item.dest) {
         linkEl.href = '#'
-        linkEl.title = '跳转到文档内目标位置'
+        linkEl.title = t('跳转到文档内目标位置')
         const dest = item.dest
         linkEl.addEventListener('click', (e) => {
           e.preventDefault()
           e.stopPropagation()
           void resolvePdfDestinationPage(doc, dest).then((targetPage) => {
             if (targetPage !== null) {
-              scrollToPagePosition(targetPage, 0, true)
+              navigateTo(targetPage, 0, true)
             }
           })
         })
@@ -1225,6 +1336,36 @@ function rebuildPageLayout(preserveFocalPosition = true, deferRenderMs = 0): voi
   }
 }
 
+function readingPosition() {
+  const overflow = viewportScrollEl.scrollWidth - viewportScrollEl.clientWidth
+  return { page: currentPage, ratio: currentScrollRatio,
+    horizontal: overflow > 0 ? viewportScrollEl.scrollLeft / overflow : 0 }
+}
+
+function updateHistoryButtons() {
+  btnBack.disabled = !jumpHistory.canBack
+  btnForward.disabled = !jumpHistory.canForward
+}
+
+function navigateTo(page: number, ratio = 0, smooth = true): void {
+  if (!pageSlots.length) return
+  const from = readingPosition()
+  jumpHistory.record(from, { page, ratio, horizontal: from.horizontal })
+  updateHistoryButtons()
+  scrollToPagePosition(page, ratio, smooth)
+}
+
+function moveHistory(direction: 'back' | 'forward') {
+  const target = jumpHistory.move(direction, readingPosition())
+  if (!target) return
+  scrollToPagePosition(target.page, target.ratio, false)
+  viewportScrollEl.scrollLeft = target.horizontal * (viewportScrollEl.scrollWidth - viewportScrollEl.clientWidth)
+  updateHistoryButtons()
+}
+
+btnBack.addEventListener('click', () => moveHistory('back'))
+btnForward.addEventListener('click', () => moveHistory('forward'))
+
 function scrollToPagePosition(page: number, ratio = 0, smooth = false): void {
   if (pageSlots.length === 0) {
     return
@@ -1239,14 +1380,16 @@ function scrollToPagePosition(page: number, ratio = 0, smooth = false): void {
   const slotHeight = slot.slotEl.offsetHeight
   const targetTop = Math.max(0, slotTop + slotHeight * clampedRatio - 16)
 
-  suppressScrollTrackingUntil = Date.now() + 360
+  const animate = smooth && Math.abs(targetTop - viewportScrollEl.scrollTop) < 400 &&
+    !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  suppressScrollTrackingUntil = Date.now() + (animate ? 360 : 40)
   currentPage = targetPage
   currentScrollRatio = clampedRatio
   updateProgressUI()
 
   viewportScrollEl.scrollTo({
     top: targetTop,
-    behavior: smooth ? 'smooth' : 'auto'
+    behavior: animate ? 'smooth' : 'instant'
   })
   void renderPageSlot(slot)
   scheduleProgressSave()
@@ -1254,7 +1397,7 @@ function scrollToPagePosition(page: number, ratio = 0, smooth = false): void {
 
 function flashAnnotationElement(annotationId: string): void {
   setTimeout(() => {
-    const els = pagesStageEl.querySelectorAll<HTMLElement>(`[data-annot-id="${annotationId}"]`)
+    const els = pagesStageEl.querySelectorAll<HTMLElement>(`[data-annot-id="${CSS.escape(annotationId)}"]`)
     els.forEach((el) => {
       el.classList.remove('annot-flash')
       void el.offsetWidth
@@ -1263,7 +1406,7 @@ function flashAnnotationElement(annotationId: string): void {
   }, 140)
 }
 
-function jumpToAnnotation(ann: PdfAnnotation): void {
+function jumpToAnnotation(ann: PdfAnnotation, record = true): void {
   let ratio = 0
   if (ann.kind === 'highlight' || ann.kind === 'underline' || ann.kind === 'strikethrough') {
     if (ann.rects.length > 0) {
@@ -1280,7 +1423,8 @@ function jumpToAnnotation(ann: PdfAnnotation): void {
     const vp = unrotatedToVisualPoint(ann.points[0], extraRotation)
     ratio = Math.max(0, vp.y - 0.12)
   }
-  scrollToPagePosition(ann.page, ratio, true)
+  if (record) navigateTo(ann.page, ratio)
+  else scrollToPagePosition(ann.page, ratio, false)
   flashAnnotationElement(ann.id)
 }
 
@@ -1354,7 +1498,7 @@ function scheduleProgressSave(immediate = false): void {
       readingTheme: readingThemeSetting,
       readingDeltaSeconds: delta
     })
-    if (updated) {
+    if (updated && updated.docId === docSummary?.docId) {
       docSummary = updated
       updateProgressUI()
     }
@@ -1531,7 +1675,7 @@ popCopyBtn.addEventListener('click', () => {
     copyTextWithGesture(pendingSelection.quote)
     window.getSelection()?.removeAllRanges()
     hideSelectionPopover()
-    showToast('已复制选中文字')
+    showToast(t('已复制选中文字'))
   }
 })
 
@@ -1554,7 +1698,7 @@ function setModalMode(mode: 'edit' | 'preview'): void {
     if (!raw) {
       const empty = document.createElement('span')
       empty.style.color = 'var(--pdf-muted-fg)'
-      empty.textContent = '暂无批注内容可预览。'
+      empty.textContent = t('暂无批注内容可预览。')
       noteModalPreview.appendChild(empty)
     } else {
       noteModalPreview.appendChild(
@@ -1597,7 +1741,7 @@ function renderMdHeadingOptions(headings: MdHeadingItem[], selectedHeading?: str
   selectMdHeading.replaceChildren()
   const eofOpt = document.createElement('option')
   eofOpt.value = ''
-  eofOpt.textContent = '文件末尾'
+  eofOpt.textContent = t('文件末尾')
   selectMdHeading.appendChild(eofOpt)
 
   for (const h of headings) {
@@ -1672,10 +1816,10 @@ function renderMdFilePickerList(): void {
     createBtn.className = 'md-file-option'
     const pathSpan = document.createElement('span')
     pathSpan.className = 'md-file-option-path'
-    pathSpan.textContent = `+ 新建并关联：${normalizedNew}`
+    pathSpan.textContent = t('+ 新建并关联：{0}', normalizedNew)
     const tag = document.createElement('span')
     tag.className = 'md-file-option-tag'
-    tag.textContent = '新建'
+    tag.textContent = t('新建')
     createBtn.append(pathSpan, tag)
     createBtn.addEventListener('click', () => {
       inputMdPath.value = normalizedNew
@@ -1695,7 +1839,7 @@ function renderMdFilePickerList(): void {
     const empty = document.createElement('div')
     empty.className = 'drawer-empty'
     empty.style.padding = '10px'
-    empty.textContent = '当前工作区暂无 .md 文件，可在上方直接输入文件名（如 notes/reading.md）新建并关联。'
+    empty.textContent = t('当前工作区暂无 .md 文件，可在上方直接输入文件名（如 notes/reading.md）新建并关联。')
     mdFileListEl.appendChild(empty)
     return
   }
@@ -1734,7 +1878,7 @@ async function ensureMdFilesLoaded(rescan = false): Promise<void> {
   const loading = document.createElement('div')
   loading.className = 'drawer-empty'
   loading.style.padding = '10px'
-  loading.textContent = '正在读取工作区 .md 文件列表…'
+  loading.textContent = t('正在读取工作区 .md 文件列表…')
   mdFileListEl.appendChild(loading)
 
   try {
@@ -1748,7 +1892,7 @@ async function ensureMdFilesLoaded(rescan = false): Promise<void> {
     const errEl = document.createElement('div')
     errEl.className = 'drawer-empty'
     errEl.style.padding = '10px'
-    errEl.textContent = '无法读取工作区文件，请直接输入相对路径。'
+    errEl.textContent = t('无法读取工作区文件，请直接输入相对路径。')
     mdFileListEl.appendChild(errEl)
   }
 }
@@ -1756,7 +1900,7 @@ async function ensureMdFilesLoaded(rescan = false): Promise<void> {
 btnToggleMdPicker.addEventListener('click', () => {
   const nextHidden = !mdPickerPanel.hidden
   mdPickerPanel.hidden = nextHidden
-  btnToggleMdPicker.textContent = nextHidden ? '选择 MD ▾' : '收起 MD ▴'
+  btnToggleMdPicker.textContent = nextHidden ? t('选择 MD ▾') : t('收起 MD ▴')
   if (!nextHidden) {
     void ensureMdFilesLoaded(false)
     setTimeout(() => inputMdPath.focus(), 20)
@@ -1819,10 +1963,17 @@ btnCopyMdExcerpt.addEventListener('click', () => {
     ...ann,
     comment: noteModalTextarea.value.trim()
   }
-  const mdSnippet = formatAnnotationExcerptForMd(docSummary, previewAnn)
+  const mdSnippet = formatAnnotationExcerptForMd(docSummary, previewAnn, language)
   copyTextWithGesture(mdSnippet)
-  showToast('已复制 Markdown 引用片段（可直接粘贴到任意 .md 笔记）')
+  showToast(t('已复制 Markdown 引用片段（可直接粘贴到任意 .md 笔记）'))
 })
+
+function refreshModalSwatches(): void {
+  renderColorSwatches(modalColorsEl, editingModalColor, (picked) => {
+    editingModalColor = picked
+    refreshModalSwatches()
+  })
+}
 
 function openAnnotationModal(
   annotId: string,
@@ -1841,7 +1992,7 @@ function openAnnotationModal(
   editingOriginalLinkedMdKey = mdLinkKey(ann.linkedMd)
   isNewlyCreatedModalAnnotation = newlyCreated
 
-  noteModalHeading.textContent = `${annotationKindLabel(ann.kind)} · 第 ${ann.page} 页`
+  noteModalHeading.textContent = annotationKindLabel(ann.kind, language) + ' · ' + t('第 {0} 页', ann.page)
   if (
     (ann.kind === 'highlight' || ann.kind === 'underline' || ann.kind === 'strikethrough') &&
     ann.quote.trim()
@@ -1852,12 +2003,6 @@ function openAnnotationModal(
     noteModalQuote.hidden = true
   }
 
-  const refreshModalSwatches = (): void => {
-    renderColorSwatches(modalColorsEl, editingModalColor, (picked) => {
-      editingModalColor = picked
-      refreshModalSwatches()
-    })
-  }
   refreshModalSwatches()
 
   noteModalTextarea.value = ann.comment
@@ -1871,7 +2016,7 @@ function openAnnotationModal(
   renderMdHeadingOptions([], editingModalLinkedMd?.heading)
 
   mdPickerPanel.hidden = !shouldExpandMd
-  btnToggleMdPicker.textContent = shouldExpandMd ? '收起 MD ▴' : '选择 MD ▾'
+  btnToggleMdPicker.textContent = shouldExpandMd ? t('收起 MD ▴') : t('选择 MD ▾')
   if (shouldExpandMd) {
     void ensureMdFilesLoaded(false)
   }
@@ -1894,6 +2039,7 @@ function closeAnnotationModal(): void {
   editingAnnotationId = null
   editingModalLinkedMd = null
   isNewlyCreatedModalAnnotation = false
+  queueMicrotask(() => void refreshRecords())
 }
 
 async function discardNewlyCreatedBlankNote(annotId: string): Promise<void> {
@@ -1972,6 +2118,9 @@ async function saveAndCloseAnnotationModal(): Promise<void> {
   }
 
   const target = annotations[idx]
+  // Only legacy blocks without a start marker need this comparison. v1.2.0
+  // generated them in Chinese even if the reader now uses English.
+  const previousContent = docSummary ? formatAnnotationExcerptForMd(docSummary, target, 'zh-CN') : undefined
   target.comment = nextComment
   target.color = nextColor
   if (nextLinkedMd) {
@@ -1984,10 +2133,12 @@ async function saveAndCloseAnnotationModal(): Promise<void> {
   const summarySnapshot = docSummary
   closeAnnotationModal()
 
+  let appendError = ''
   let appendedLink: MdLinkRef | null = null
+  if (shouldAppendToMd && !orca.plugin?.request) appendError = t('当前宿主无法写入 Markdown')
   if (shouldAppendToMd && nextLinkedMd && summarySnapshot && orca.plugin?.request) {
     try {
-      const snippet = formatAnnotationExcerptForMd(summarySnapshot, target)
+      const snippet = formatAnnotationExcerptForMd(summarySnapshot, target, language)
       const appendRes = await orca.plugin.request(
         'pdf.appendToMd',
         cleanJson({
@@ -1995,6 +2146,7 @@ async function saveAndCloseAnnotationModal(): Promise<void> {
           relativePath: nextLinkedMd.relativePath,
           ...(nextLinkedMd.heading ? { heading: nextLinkedMd.heading } : {}),
           createIfMissing: true,
+          previousContent,
           content: snippet
         })
       )
@@ -2008,25 +2160,27 @@ async function saveAndCloseAnnotationModal(): Promise<void> {
         appendedLink = target.linkedMd
         mdFilesLoaded = false
       } else if (appendRes.reason) {
-        showToast(`写入 MD 失败：${appendRes.reason}`)
+        appendError = appendRes.reason
       }
     } catch (err) {
-      showToast(`写入 MD 失败：${err instanceof Error ? err.message : String(err)}`)
+      appendError = err instanceof Error ? err.message : String(err)
     }
   }
 
-  const ok = await commitAnnotationsChange([page])
-  if (shouldOpenMdAfter && target.linkedMd) {
+  if (!await commitAnnotationsChange([page])) return
+  if (appendError) {
+    showToast(t('写入 MD 失败：{0}', appendError), { durationMs: 8000 })
+  } else if (shouldOpenMdAfter && target.linkedMd) {
     void openWorkspaceMdFile(target.linkedMd)
   } else if (appendedLink) {
     const linkToOpen = appendedLink
-    showToast(`✓ 已保存并写入摘录至 ${linkToOpen.relativePath}`, {
-      actionLabel: '打开 MD',
+    showToast(t('✓ 已保存并写入摘录至 {0}', linkToOpen.relativePath), {
+      actionLabel: t('打开 MD'),
       onAction: () => void openWorkspaceMdFile(linkToOpen),
       durationMs: 5200
     })
-  } else if (ok) {
-    showToast('✓ 批注笔记已自动保存', { durationMs: 2200 })
+  } else {
+    showToast(t('✓ 批注笔记已自动保存'), { durationMs: 2200 })
   }
 }
 
@@ -2047,11 +2201,11 @@ btnModalDelete.addEventListener('click', async () => {
   pushUndoSnapshot()
   annotations.splice(idx, 1)
   closeAnnotationModal()
-  await commitAnnotationsChange([page])
-  showToast('已删除该批注')
+  if (await commitAnnotationsChange([page])) showToast(t('已删除该批注'))
 })
 
 noteModalTextarea.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented || importDialog.open || e.isComposing) return
   const mod = e.metaKey || e.ctrlKey
   if ((e.key === 'Enter' && mod) || (mod && e.key.toLowerCase() === 's')) {
     e.preventDefault()
@@ -2083,12 +2237,13 @@ async function toggleCurrentPageBookmark(customLabel?: string): Promise<void> {
   if (!docSummary) {
     return
   }
+  pushUndoSnapshot()
   const existingIdx = bookmarks.findIndex((b) => b.page === currentPage)
   if (existingIdx >= 0 && customLabel === undefined) {
     bookmarks.splice(existingIdx, 1)
-    showToast(`已移除第 ${currentPage} 页书签`)
+    showToast(t('已移除第 {0} 页书签', currentPage))
   } else {
-    const label = customLabel?.trim() || `第 ${currentPage} 页`
+    const label = customLabel?.trim() || ''
     if (existingIdx >= 0) {
       bookmarks[existingIdx].label = label
     } else {
@@ -2100,83 +2255,144 @@ async function toggleCurrentPageBookmark(customLabel?: string): Promise<void> {
       })
     }
     bookmarks.sort((a, b) => a.page - b.page)
-    showToast(`已添加书签：${label}`)
+    showToast(t('已添加书签：{0}', label || t('第 {0} 页', currentPage)))
   }
   updateProgressUI()
   if (drawerOpen && activeDrawerTab === 'bookmarks') {
     renderDrawerContent()
   }
-  setSaveIndicator('saving')
-  lastLocalStorageWriteAt = Date.now()
-  try {
-    const res = await persistDocAnnotations(docSummary.docId, undefined, bookmarks)
-    if (res?.summary) {
-      docSummary = res.summary
-    }
-    setSaveIndicator('saved')
-  } catch (err) {
-    setSaveIndicator('error')
-    showToast(`书签保存失败：${err instanceof Error ? err.message : String(err)}`)
-  }
+  await saveRecords()
 }
 
-async function loadPdfOutline(doc: PDFDocumentProxy): Promise<ResolvedOutlineItem[]> {
+async function loadPdfOutline(doc: PDFDocumentProxy): Promise<OutlineEntry[]> {
   const raw = await doc.getOutline().catch(() => null)
-  if (!raw || raw.length === 0) {
-    return []
-  }
-  const items: ResolvedOutlineItem[] = []
-
-  async function walk(nodes: OutlineNode[], depth: number): Promise<void> {
+  if (!raw) return []
+  const items: OutlineEntry[] = []
+  async function walk(nodes: OutlineNode[], depth: number, parent: number): Promise<void> {
     for (const node of nodes) {
+      if (pdfDoc !== doc) return
       const page = await resolvePdfDestinationPage(doc, node.dest)
-      items.push({
-        title: node.title?.trim() || '未命名章节',
-        page,
-        depth
-      })
-      if (node.items && node.items.length > 0 && depth < 5) {
-        await walk(node.items, depth + 1)
-      }
+      const index = items.length
+      const hasChildren = Boolean(node.items?.length && depth < 64)
+      items.push({ title: node.title?.trim() || t('未命名章节'), page, depth, parent, hasChildren })
+      if (hasChildren) await walk(node.items, depth + 1, index)
     }
   }
-
-  await walk(raw, 0)
+  await walk(raw, 0, -1)
   return items
 }
 
+function followChapter(force = false) {
+  let index = activeChapter(outlineItems, currentPage)
+  if (!force && lastChapter === index) return
+  lastChapter = index
+  drawerContentEl.querySelector('[aria-current="location"]')?.removeAttribute('aria-current')
+  while (index >= 0) {
+    const row = drawerContentEl.querySelector<HTMLElement>('[data-chapter="' + index + '"]')
+    if (row) {
+      row.setAttribute('aria-current', 'location')
+      if (!inputOutline.value) row.scrollIntoView({ block: 'nearest' })
+      break
+    }
+    index = outlineItems[index].parent
+  }
+}
+
+function emptyDrawer(message: string) {
+  const empty = document.createElement('div')
+  empty.className = 'drawer-empty'
+  empty.textContent = message
+  drawerContentEl.appendChild(empty)
+}
+
+function renderOutline() {
+  const filter = inputOutline.value
+  const indices = visibleChapters(outlineItems, collapsedChapters, filter)
+  const parents = outlineItems.filter(item => item.hasChildren).length
+  btnFold.textContent = collapsedChapters.size === parents && parents ? t('全部展开') : t('全部折叠')
+  btnFold.disabled = !parents || Boolean(filter)
+  if (!indices.length) {
+    emptyDrawer(outlineItems.length ? t('没有匹配的章节。') : t('此 PDF 未内置目录，可使用缩略图或书签导航。'))
+    return
+  }
+  for (const index of indices) {
+    const item = outlineItems[index]
+    const row = document.createElement('div')
+    row.className = 'chapter-row'
+    row.dataset.chapter = String(index)
+    row.style.paddingLeft = Math.min(item.depth, 7) * 13 + 'px'
+    const toggle = document.createElement('button')
+    toggle.className = 'chapter-toggle'
+    toggle.type = 'button'
+    const expanded = !collapsedChapters.has(index) || Boolean(filter)
+    if (item.hasChildren) {
+      toggle.textContent = expanded ? '▾' : '▸'
+      toggle.setAttribute('aria-label', (expanded ? t('折叠') : t('展开')) + ' ' + item.title)
+      toggle.setAttribute('aria-expanded', String(expanded))
+      toggle.disabled = Boolean(filter)
+      toggle.onclick = () => {
+        if (expanded) collapsedChapters.add(index)
+        else collapsedChapters.delete(index)
+        const scroll = drawerContentEl.scrollTop
+        renderDrawerContent()
+        drawerContentEl.scrollTop = scroll
+        drawerContentEl.querySelector<HTMLButtonElement>('[data-chapter="' + index + '"] button')?.focus({ preventScroll: true })
+      }
+    } else {
+      toggle.style.visibility = 'hidden'
+    }
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'outline-item'
+    btn.title = item.title
+    const label = document.createElement('span')
+    label.textContent = item.title
+    btn.appendChild(label)
+    const page = item.page
+    if (page !== null) {
+      const pg = document.createElement('span')
+      pg.className = 'outline-page'
+      pg.textContent = t('第 {0} 页', page)
+      btn.appendChild(pg)
+      btn.onclick = () => navigateTo(page)
+    } else if (item.hasChildren) btn.onclick = () => toggle.click()
+    else btn.disabled = true
+    row.append(toggle, btn)
+    drawerContentEl.appendChild(row)
+  }
+  followChapter(true)
+}
+
+inputOutline.addEventListener('input', () => {
+  renderDrawerContent()
+  drawerContentEl.scrollTop = 0
+})
+btnFold.onclick = () => {
+  if (collapsedChapters.size === outlineItems.filter(item => item.hasChildren).length) collapsedChapters.clear()
+  else outlineItems.forEach((item, i) => { if (item.hasChildren) collapsedChapters.add(i) })
+  renderDrawerContent()
+}
+$('btn-outline-current').onclick = () => {
+  inputOutline.value = ''
+  const index = activeChapter(outlineItems, currentPage)
+  for (let i = index; i >= 0; i = outlineItems[i].parent) collapsedChapters.delete(i)
+  renderDrawerContent()
+  if (index < 0) drawerContentEl.scrollTop = 0
+}
+
 function renderDrawerContent(): void {
+  thumbnails?.destroy()
+  thumbnails = null
   drawerContentEl.replaceChildren()
+  $('drawer-outline-row').hidden = activeDrawerTab !== 'outline'
   drawerFilterRow.hidden = activeDrawerTab !== 'annotations'
   drawerBookmarkRow.hidden = activeDrawerTab !== 'bookmarks'
-
-  if (activeDrawerTab === 'outline') {
-    if (outlineItems.length === 0) {
-      const empty = document.createElement('div')
-      empty.className = 'drawer-empty'
-      empty.textContent = '此 PDF 未内置章节目录，可使用「书签」或「批注」快速定位。'
-      drawerContentEl.appendChild(empty)
-      return
-    }
-    for (const item of outlineItems) {
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = 'outline-item'
-      btn.style.paddingLeft = `${8 + item.depth * 14}px`
-      const label = document.createElement('span')
-      label.textContent = item.title
-      label.style.overflow = 'hidden'
-      label.style.textOverflow = 'ellipsis'
-      label.style.whiteSpace = 'nowrap'
-      btn.appendChild(label)
-      if (item.page !== null) {
-        const pg = document.createElement('span')
-        pg.className = 'outline-page'
-        pg.textContent = `p.${item.page}`
-        btn.appendChild(pg)
-        btn.addEventListener('click', () => scrollToPagePosition(item.page!, 0, true))
-      }
-      drawerContentEl.appendChild(btn)
+  if (activeDrawerTab === 'outline') return renderOutline()
+  if (activeDrawerTab === 'results') return renderSearchResults(true)
+  if (activeDrawerTab === 'thumbnails') {
+    if (pdfDoc) {
+      thumbnails = createThumbnails(drawerContentEl, pdfDoc, extraRotation, page => navigateTo(page))
+      thumbnails.select(currentPage)
     }
     return
   }
@@ -2205,8 +2421,8 @@ function renderDrawerContent(): void {
       const empty = document.createElement('div')
       empty.className = 'drawer-empty'
       empty.textContent = query
-        ? '没有匹配的批注内容。'
-        : '暂无批注。在页面上划选文字即可高亮摘录，或切换顶部「便签 / 框选 / 画笔」工具添加批注。'
+        ? t('没有匹配的批注内容。')
+        : t('暂无批注。在页面上划选文字即可高亮摘录，或切换顶部「便签 / 框选 / 画笔」工具添加批注。')
       drawerContentEl.appendChild(empty)
       return
     }
@@ -2220,9 +2436,9 @@ function renderDrawerContent(): void {
       const header = document.createElement('div')
       header.className = 'annot-card-header'
       const leftSpan = document.createElement('span')
-      leftSpan.textContent = `${annotationKindLabel(ann.kind)} · ${colorDef.label}`
+      leftSpan.textContent = annotationKindLabel(ann.kind, language) + ' · ' + colorLabelFor(ann.color, language)
       const rightSpan = document.createElement('span')
-      rightSpan.textContent = `第 ${ann.page} 页`
+      rightSpan.textContent = t('第 {0} 页', ann.page)
       header.append(leftSpan, rightSpan)
       card.appendChild(header)
 
@@ -2251,7 +2467,7 @@ function renderDrawerContent(): void {
         chip.type = 'button'
         chip.className = 'annot-md-chip'
         chip.textContent = `📄 ${link.relativePath}${link.heading ? ` · ${link.heading}` : ''}`
-        chip.title = `点击在 Orca 中打开 ${link.relativePath}`
+        chip.title = t('点击在 Orca 中打开 {0}', link.relativePath)
         chip.addEventListener('click', (e) => {
           e.stopPropagation()
           void openWorkspaceMdFile(link)
@@ -2265,19 +2481,19 @@ function renderDrawerContent(): void {
       const copyMdBtn = document.createElement('button')
       copyMdBtn.type = 'button'
       copyMdBtn.className = 'mini-btn'
-      copyMdBtn.textContent = '复制 MD'
+      copyMdBtn.textContent = t('复制 MD')
       copyMdBtn.addEventListener('click', (e) => {
         e.stopPropagation()
         if (docSummary) {
-          copyTextWithGesture(formatAnnotationExcerptForMd(docSummary, ann))
-          showToast('已复制 Markdown 引用片段')
+          copyTextWithGesture(formatAnnotationExcerptForMd(docSummary, ann, language))
+          showToast(t('已复制 Markdown 引用片段'))
         }
       })
 
       const editBtn = document.createElement('button')
       editBtn.type = 'button'
       editBtn.className = 'mini-btn'
-      editBtn.textContent = '编辑'
+      editBtn.textContent = t('编辑')
       editBtn.addEventListener('click', (e) => {
         e.stopPropagation()
         openAnnotationModal(ann.id, false)
@@ -2286,7 +2502,7 @@ function renderDrawerContent(): void {
       const delBtn = document.createElement('button')
       delBtn.type = 'button'
       delBtn.className = 'mini-btn danger'
-      delBtn.textContent = '删除'
+      delBtn.textContent = t('删除')
       delBtn.addEventListener('click', async (e) => {
         e.stopPropagation()
         pushUndoSnapshot()
@@ -2305,7 +2521,7 @@ function renderDrawerContent(): void {
   if (bookmarks.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'drawer-empty'
-    empty.textContent = '暂无书签。点击工具栏「☆ 书签」或在上方输入备注快速添加。'
+    empty.textContent = t('暂无书签。点击工具栏「☆ 书签」或在上方输入备注快速添加。')
     drawerContentEl.appendChild(empty)
     return
   }
@@ -2320,129 +2536,217 @@ function renderDrawerContent(): void {
     const titleSpan = document.createElement('span')
     titleSpan.style.color = 'var(--pdf-fg)'
     titleSpan.style.fontWeight = '500'
-    titleSpan.textContent = `★ ${bm.label}`
-    const pageSpan = document.createElement('span')
-    pageSpan.textContent = `第 ${bm.page} 页`
-    row.append(titleSpan, pageSpan)
+    const page = t('第 {0} 页', bm.page)
+    titleSpan.textContent = '★ ' + (bm.label || page)
+    row.append(titleSpan)
+    if (bm.label) {
+      const pageSpan = document.createElement('span')
+      pageSpan.textContent = page
+      row.append(pageSpan)
+    }
 
     const actions = document.createElement('div')
     actions.className = 'annot-card-actions'
     const delBtn = document.createElement('button')
     delBtn.type = 'button'
     delBtn.className = 'mini-btn danger'
-    delBtn.textContent = '移除'
+    delBtn.textContent = t('移除')
     delBtn.addEventListener('click', async (e) => {
       e.stopPropagation()
+      pushUndoSnapshot()
       bookmarks = bookmarks.filter((x) => x.id !== bm.id)
       updateProgressUI()
       renderDrawerContent()
-      if (docSummary) {
-        await persistDocAnnotations(docSummary.docId, undefined, bookmarks)
-        setSaveIndicator('saved')
-      }
+      await saveRecords()
     })
     actions.appendChild(delBtn)
 
     card.append(row, actions)
-    card.addEventListener('click', () => scrollToPagePosition(bm.page, 0, true))
+    card.addEventListener('click', () => navigateTo(bm.page, 0, true))
     drawerContentEl.appendChild(card)
   }
 }
 
-async function runFullTextSearch(rawQuery: string): Promise<void> {
-  const seq = ++searchSequence
-  const query = rawQuery.trim()
-  searchMatches = []
-  activeSearchIndex = -1
-  for (const slot of pageSlots) {
-    slot.searchLayerEl.replaceChildren()
-  }
-
-  if (!query || !pdfDoc) {
-    searchStatusEl.textContent = '输入关键词'
+function renderSearchResults(reveal = false): void {
+  if (!drawerOpen || activeDrawerTab !== 'results') return
+  const prevScroll = drawerContentEl.scrollTop
+  drawerContentEl.replaceChildren()
+  if (!searchMatches.length) {
+    emptyDrawer(!inputSearch.value.trim() ? t('输入关键词，按页查看匹配段落。') :
+      searchInProgress ? t('正在搜索…') : t('没有匹配的文字。扫描件可能缺少文字层。'))
     return
   }
-
-  searchStatusEl.textContent = '搜索中…'
-  const doc = pdfDoc
-
-  for (let p = 1; p <= doc.numPages; p += 1) {
-    if (seq !== searchSequence || pdfDoc !== doc) {
-      return
+  const fragment = document.createDocumentFragment()
+  function more(start: number, label: string) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'tb-btn'
+    button.textContent = label
+    button.onclick = () => {
+      resultStart = start
+      renderSearchResults()
+      drawerContentEl.scrollTop = 0
     }
-    let pageIndex = pageTextIndexCache.get(p)
-    if (!pageIndex) {
-      const page = await doc.getPage(p)
-      const unrotViewport = page.getViewport({ scale: 1, rotation: page.rotate || 0 })
-      const textContent = await page.getTextContent()
-      if (seq !== searchSequence || pdfDoc !== doc) {
-        return
-      }
-      pageIndex = buildPageTextIndex(p, unrotViewport, textContent)
-      pageTextIndexCache.set(p, pageIndex)
+    fragment.appendChild(button)
+  }
+  if (resultStart > 0) more(resultStart - RESULTS_PER_PAGE, t('↑ 上一组匹配'))
+  const end = Math.min(searchMatches.length, resultStart + RESULTS_PER_PAGE)
+  let page = 0
+  for (let i = resultStart; i < end; i++) {
+    const hit = searchMatches[i]
+    if (page !== hit.page) {
+      page = hit.page
+      const title = document.createElement('div')
+      title.className = 'result-page'
+      title.textContent = t('第 {0} 页 · {1} 处', page, hitsByPage.get(page)!.length)
+      fragment.appendChild(title)
     }
-    const pageHits = searchPageTextIndex(pageIndex, query)
-    for (const hit of pageHits) {
-      searchMatches.push(hit)
-    }
+    const text = pageTextIndexCache.get(page)!.displayText
+    const button = document.createElement('button')
+    button.className = 'result-match'
+    button.type = 'button'
+    button.dataset.match = String(i)
+    const mark = document.createElement('mark')
+    mark.textContent = text.slice(hit.start, hit.end)
+    button.append((hit.start > 32 ? '…' : '') + text.slice(Math.max(0, hit.start - 32), hit.start),
+      mark, text.slice(hit.end, hit.end + 44) + (hit.end + 44 < text.length ? '…' : ''))
+    if (i === activeSearchIndex) button.setAttribute('aria-current', 'true')
+    button.onclick = () => focusSearchMatch(i)
+    fragment.appendChild(button)
   }
-
-  if (seq !== searchSequence) {
-    return
-  }
-
-  if (searchMatches.length === 0) {
-    searchStatusEl.textContent = '0 个匹配'
-    return
-  }
-
-  const firstFromCurrent = searchMatches.findIndex((m) => m.page >= currentPage)
-  activeSearchIndex = firstFromCurrent >= 0 ? firstFromCurrent : 0
-  focusActiveSearchMatch()
+  if (end < searchMatches.length) more(end, t('下一组匹配 ↓'))
+  drawerContentEl.appendChild(fragment)
+  drawerContentEl.scrollTop = prevScroll
+  if (reveal) drawerContentEl.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' })
 }
 
-function focusActiveSearchMatch(): void {
-  if (searchMatches.length === 0 || activeSearchIndex < 0) {
+function resetSearch(): void {
+  if (searchDebounce) clearTimeout(searchDebounce)
+  searchDebounce = null
+  searchSequence++
+  for (const p of hitsByPage.keys()) pageSlots[p - 1]?.searchLayerEl.replaceChildren()
+  hitsByPage.clear()
+  searchMatches.length = 0
+  failedSearchPages = 0
+  resultStart = 0
+  activeSearchIndex = -1
+  searchInProgress = false
+  searchStatusEl.textContent = t('输入关键词')
+  btnSearchPrev.disabled = btnSearchNext.disabled = true
+}
+
+function updateSearchStatus(): void {
+  const count = searchMatches.length
+  const status = activeSearchIndex >= 0 ? (activeSearchIndex + 1) + ' / ' + count : t('{0} 个匹配', count)
+  const skipped = failedSearchPages ? ' · ' + t('跳过 {0} 页', failedSearchPages) : ''
+  searchStatusEl.textContent = (searchInProgress ? t('搜索中 · ') : '') + status + skipped
+  btnSearchPrev.disabled = btnSearchNext.disabled = !count
+}
+
+async function runFullTextSearch(rawQuery: string): Promise<void> {
+  resetSearch()
+  const seq = searchSequence
+  const query = rawQuery.trim()
+  const doc = pdfDoc
+  if (!query || !doc) {
+    renderSearchResults()
     return
   }
-  searchStatusEl.textContent = `${activeSearchIndex + 1} / ${searchMatches.length}`
-  for (const slot of pageSlots) {
-    renderSearchHitsOnSlot(slot)
+  const startPage = currentPage
+  searchInProgress = true
+  updateSearchStatus()
+  renderSearchResults()
+  let lastUpdate = performance.now()
+  for (let p = 1; p <= doc.numPages; p++) {
+    if (seq !== searchSequence || pdfDoc !== doc) return
+    let index = pageTextIndexCache.get(p)
+    if (!index) {
+      try {
+        const page = await doc.getPage(p)
+        const viewport = page.getViewport({ scale: 1, rotation: page.rotate || 0 })
+        const content = await page.getTextContent()
+        if (seq !== searchSequence || pdfDoc !== doc) return
+        index = buildPageTextIndex(p, viewport, content)
+        pageTextIndexCache.set(p, index)
+      } catch {
+        if (seq !== searchSequence || pdfDoc !== doc) return
+        failedSearchPages++
+        continue
+      }
+    }
+    const hits = searchPageTextIndex(index, query)
+    if (hits.length) {
+      hitsByPage.set(p, hits)
+      const first = searchMatches.length
+      for (const hit of hits) searchMatches.push(hit)
+      if (activeSearchIndex < 0 && p >= startPage) focusSearchMatch(first)
+      else renderSearchHitsOnSlot(pageSlots[p - 1])
+    }
+    if (performance.now() - lastUpdate > 85) {
+      updateSearchStatus()
+      renderSearchResults()
+      await new Promise<void>(resolve => setTimeout(resolve, 0))
+      lastUpdate = performance.now()
+    }
   }
-  const match = searchMatches[activeSearchIndex]
+  if (seq !== searchSequence || pdfDoc !== doc) return
+  searchInProgress = false
+  if (searchMatches.length && activeSearchIndex < 0) focusSearchMatch(0)
+  else {
+    updateSearchStatus()
+    renderSearchResults()
+  }
+}
+
+function focusSearchMatch(index: number): void {
+  const match = searchMatches[index]
+  if (!match) return
+  const previous = searchMatches[activeSearchIndex]
+  activeSearchIndex = index
+  resultStart = Math.floor(index / RESULTS_PER_PAGE) * RESULTS_PER_PAGE
+  if (previous && previous.page !== match.page) renderSearchHitsOnSlot(pageSlots[previous.page - 1])
+  renderSearchHitsOnSlot(pageSlots[match.page - 1])
+  updateSearchStatus()
+  renderSearchResults(true)
   const vr = transformRect(match.rects[0], unrotatedToVisualPoint, extraRotation)
-  scrollToPagePosition(match.page, Math.max(0, vr.y - 0.18), true)
+  navigateTo(match.page, Math.max(0, vr.y - 0.18))
 }
 
 function stepSearchMatch(delta: 1 | -1): void {
-  if (searchMatches.length === 0) {
-    return
-  }
-  activeSearchIndex = (activeSearchIndex + delta + searchMatches.length) % searchMatches.length
-  focusActiveSearchMatch()
+  if (!searchMatches.length) return
+  focusSearchMatch((activeSearchIndex + delta + searchMatches.length) % searchMatches.length)
 }
 
-btnToggleDrawer.addEventListener('click', () => {
-  drawerOpen = !drawerOpen
-  sideDrawerEl.hidden = !drawerOpen
-  btnToggleDrawer.classList.toggle('active', drawerOpen)
-  if (drawerOpen) {
+function setDrawer(open: boolean, tab: DrawerTab = activeDrawerTab): void {
+  const resize = drawerOpen !== open
+  drawerOpen = open
+  activeDrawerTab = tab
+  sideDrawerEl.hidden = !open
+  btnToggleDrawer.classList.toggle('active', open)
+  btnToggleDrawer.setAttribute('aria-expanded', String(open))
+  btnShowResults.classList.toggle('active', open && tab === 'results')
+  for (const b of document.querySelectorAll<HTMLButtonElement>('[data-drawer-tab]')) {
+    b.classList.toggle('active', b.dataset.drawerTab === tab)
+    b.setAttribute('role', 'tab')
+    b.setAttribute('aria-selected', String(b.dataset.drawerTab === tab))
+  }
+  if (open) {
+    drawerContentEl.scrollTop = 0
     renderDrawerContent()
+  } else {
+    thumbnails?.destroy()
+    thumbnails = null
   }
-  if (zoomMode === 'fit-width' || zoomMode === 'fit-page') {
-    rebuildPageLayout(true)
-  }
-})
+  if ((resize && zoomMode !== 'custom') || zoomMode === 'fit-page') rebuildPageLayout(true)
+}
 
+btnToggleDrawer.onclick = () => setDrawer(!drawerOpen)
 for (const tabBtn of document.querySelectorAll<HTMLButtonElement>('[data-drawer-tab]')) {
-  tabBtn.addEventListener('click', () => {
-    const nextTab = tabBtn.dataset.drawerTab as 'outline' | 'annotations' | 'bookmarks'
-    activeDrawerTab = nextTab
-    for (const b of document.querySelectorAll<HTMLButtonElement>('[data-drawer-tab]')) {
-      b.classList.toggle('active', b.dataset.drawerTab === nextTab)
-    }
-    renderDrawerContent()
-  })
+  tabBtn.onclick = () => {
+    const tab = tabBtn.dataset.drawerTab as DrawerTab
+    if (tab === 'results' && searchBarEl.hidden) openSearchBar()
+    else setDrawer(true, tab)
+  }
 }
 
 inputAnnotFilter.addEventListener('input', () => renderDrawerContent())
@@ -2462,20 +2766,20 @@ inputBookmarkLabel.addEventListener('keydown', (e) => {
 
 btnPrevPage.addEventListener('click', () => {
   if (currentPage > 1) {
-    scrollToPagePosition(currentPage - 1, 0, false)
+    navigateTo(currentPage - 1, 0, false)
   }
 })
 
 btnNextPage.addEventListener('click', () => {
   if (pdfDoc && currentPage < pdfDoc.numPages) {
-    scrollToPagePosition(currentPage + 1, 0, false)
+    navigateTo(currentPage + 1, 0, false)
   }
 })
 
 inputPage.addEventListener('change', () => {
   const parsed = Number(inputPage.value)
   if (Number.isFinite(parsed) && pdfDoc) {
-    scrollToPagePosition(clamp(parsed, 1, pdfDoc.numPages), 0, false)
+    navigateTo(clamp(parsed, 1, pdfDoc.numPages), 0, false)
   } else {
     inputPage.value = String(currentPage)
   }
@@ -2485,7 +2789,7 @@ btnBookmark.addEventListener('click', () => {
   void toggleCurrentPageBookmark()
 })
 
-for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
+for (const btn of document.querySelectorAll<HTMLButtonElement>('button[data-tool]')) {
   btn.addEventListener('mousedown', (e) => {
     const tool = btn.dataset.tool as ReaderTool
     if (
@@ -2514,17 +2818,16 @@ async function manualFlushAllSaves(showConfirmation = true): Promise<void> {
     return
   }
   setSaveIndicator('saving')
-  lastLocalStorageWriteAt = Date.now()
   try {
-    await persistDocAnnotations(docSummary.docId, annotations, bookmarks)
+    if (!await saveRecords()) return
     scheduleProgressSave(true)
     setSaveIndicator('saved')
     if (showConfirmation) {
       showToast(
-        `✓ 已保存 ${annotations.length} 条批注、${bookmarks.length} 个书签与当前阅读进度（下次打开自动恢复）`,
+        t('✓ 已保存 {0} 条批注、{1} 个书签与当前阅读进度（下次打开自动恢复）', annotations.length, bookmarks.length),
         docController && !docController.readOnly && annotations.length > 0 && !hasPendingPdfDiskSave
           ? {
-              actionLabel: '同时写回原 PDF',
+              actionLabel: t('同时写回原 PDF'),
               onAction: () => actionBakePdf.click(),
               durationMs: 6000
             }
@@ -2533,7 +2836,7 @@ async function manualFlushAllSaves(showConfirmation = true): Promise<void> {
     }
   } catch (err) {
     setSaveIndicator('error')
-    showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`)
+    showToast(t('保存失败：{0}', err instanceof Error ? err.message : String(err)))
   }
 }
 
@@ -2577,6 +2880,7 @@ btnRotate.addEventListener('click', () => {
     renderAnnotationsOnSlot(slot)
     renderSearchHitsOnSlot(slot)
   }
+  if (thumbnails) renderDrawerContent()
   rebuildPageLayout(true)
   scheduleProgressSave()
 })
@@ -2590,20 +2894,28 @@ btnTheme.addEventListener('click', () => {
 })
 
 function openSearchBar(): void {
+  if (immersive) setImmersive(false)
+  if (searchBarEl.hidden) {
+    beforeSearch = { open: drawerOpen, tab: activeDrawerTab }
+    resetSearch()
+  }
   searchBarEl.hidden = false
+  setDrawer(true, 'results')
   inputSearch.focus()
   inputSearch.select()
+  if (inputSearch.value && !searchMatches.length && !searchInProgress) void runFullTextSearch(inputSearch.value)
 }
 
 function closeSearchBar(): void {
   searchBarEl.hidden = true
-  searchSequence += 1
-  searchMatches = []
-  activeSearchIndex = -1
-  for (const slot of pageSlots) {
-    slot.searchLayerEl.replaceChildren()
-  }
+  resetSearch()
+  if (beforeSearch && activeDrawerTab === 'results') setDrawer(beforeSearch.open, beforeSearch.tab)
+  beforeSearch = null
+  if (zoomMode === 'fit-page') rebuildPageLayout()
+  viewportScrollEl.focus({ preventScroll: true })
 }
+
+btnShowResults.onclick = () => setDrawer(!drawerOpen || activeDrawerTab !== 'results', 'results')
 
 btnToggleSearch.addEventListener('click', () => {
   if (searchBarEl.hidden) {
@@ -2617,9 +2929,9 @@ btnSearchClose.addEventListener('click', closeSearchBar)
 
 let searchDebounce: ReturnType<typeof setTimeout> | null = null
 inputSearch.addEventListener('input', () => {
-  if (searchDebounce) {
-    clearTimeout(searchDebounce)
-  }
+  resetSearch()
+  searchInProgress = Boolean(inputSearch.value.trim())
+  renderSearchResults()
   searchDebounce = setTimeout(() => {
     void runFullTextSearch(inputSearch.value)
   }, 220)
@@ -2628,7 +2940,8 @@ inputSearch.addEventListener('input', () => {
 inputSearch.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault()
-    stepSearchMatch(e.shiftKey ? -1 : 1)
+    if (searchDebounce) void runFullTextSearch(inputSearch.value)
+    else stepSearchMatch(e.shiftKey ? -1 : 1)
   } else if (e.key === 'Escape') {
     e.preventDefault()
     closeSearchBar()
@@ -2664,11 +2977,13 @@ actionBakePdf.addEventListener('click', async () => {
     return
   }
   if (docController.readOnly) {
-    showToast('当前标签页为只读视图，请使用「另存为带批注 PDF...」导出。')
+    showToast(t('当前标签页为只读视图，请使用「另存为带批注 PDF...」导出。'))
     return
   }
   try {
-    const baked = await bakeAnnotationsIntoPdf(masterPdfBytes, annotations)
+    if (!await saveRecords() || !savedData) return
+    const baked = await bakeAnnotationsIntoPdf(masterPdfBytes, savedData.annotations,
+      savedData.deletedAnnotationIds ?? [])
     const nextHash = await sha256HexFromBytes(baked)
     await registerBakedPdfHash(docSummary.docId, nextHash)
     await docController.applyPdfBytes(baked)
@@ -2676,22 +2991,24 @@ actionBakePdf.addEventListener('click', async () => {
     currentSha256 = nextHash
     hasPendingPdfDiskSave = true
     showToast(
-      `已将 ${annotations.length} 条批注写入当前 PDF 标签页，按 Cmd/Ctrl+S 即可保存至原文件！`,
+      t('已将 {0} 条批注写入当前 PDF 标签页，按 Cmd/Ctrl+S 即可保存至原文件！', annotations.length),
       { durationMs: 6500 }
     )
   } catch (err) {
-    showToast(`写回 PDF 失败：${err instanceof Error ? err.message : '未知错误'}`)
+    showToast(t('写回 PDF 失败：{0}', err instanceof Error ? err.message : t('未知错误')))
   }
 })
 
 actionExportPdf.addEventListener('click', async () => {
   exportMenuEl.hidden = true
   if (!orca.files || masterPdfBytes.byteLength === 0) {
-    showToast('当前客户端不支持文件另存为对话框。')
+    showToast(t('当前客户端不支持文件另存为对话框。'))
     return
   }
   try {
-    const baked = await bakeAnnotationsIntoPdf(masterPdfBytes, annotations)
+    if (!await saveRecords() || !savedData) return
+    const baked = await bakeAnnotationsIntoPdf(masterPdfBytes, savedData.annotations,
+      savedData.deletedAnnotationIds ?? [])
     const copy = baked.slice()
     const res = await orca.files.saveAs({
       suggestedName: `${safeDocFileStem()}-annotated.pdf`,
@@ -2699,10 +3016,10 @@ actionExportPdf.addEventListener('click', async () => {
       data: copy.buffer
     })
     if (res.status === 'saved') {
-      showToast('已成功导出带原生批注的 PDF 文件！')
+      showToast(t('已成功导出带原生批注的 PDF 文件！'))
     }
   } catch (err) {
-    showToast(`导出 PDF 失败：${err instanceof Error ? err.message : '未知错误'}`)
+    showToast(t('导出 PDF 失败：{0}', err instanceof Error ? err.message : t('未知错误')))
   }
 })
 
@@ -2715,7 +3032,7 @@ actionExportMd.addEventListener('click', async () => {
     docId: docSummary.docId,
     annotations,
     bookmarks
-  })
+  }, language)
   if (orca.files) {
     const res = await orca.files.saveAs({
       suggestedName: `${safeDocFileStem()}-notes.md`,
@@ -2723,11 +3040,11 @@ actionExportMd.addEventListener('click', async () => {
       data: md
     })
     if (res.status === 'saved') {
-      showToast('已导出 Markdown 阅读笔记！')
+      showToast(t('已导出 Markdown 阅读笔记！'))
     }
   } else {
     copyTextWithGesture(md)
-    showToast('已将 Markdown 阅读笔记复制到剪贴板！')
+    showToast(t('已将 Markdown 阅读笔记复制到剪贴板！'))
   }
 })
 
@@ -2753,7 +3070,7 @@ actionExportJson.addEventListener('click', async () => {
     data: payload
   })
   if (res.status === 'saved') {
-    showToast('已导出 .annotations.json 备份文件！')
+    showToast(t('已导出 .annotations.json 备份文件！'))
   }
 })
 
@@ -2763,55 +3080,67 @@ actionImportJson.addEventListener('click', () => {
   inputImportJson.click()
 })
 
+const importDialog = $<HTMLDialogElement>('import-dialog')
+let refreshImportDetails: (() => void) | undefined
 inputImportJson.addEventListener('change', async () => {
   const file = inputImportJson.files?.[0]
-  if (!file || !docSummary) {
-    return
-  }
+  const doc = docSummary
+  if (!file || !doc || importDialog.open) return
   try {
-    const text = await file.text()
-    const {
-      annotations: incomingAnnots,
-      bookmarks: incomingBookmarks,
-      skipped
-    } = parseImportedAnnotationsJson(text, pdfDoc?.numPages ?? 0)
-    if (incomingAnnots.length === 0 && incomingBookmarks.length === 0) {
-      showToast('所选 JSON 文件中未包含有效的批注或书签数据。')
+    const incoming = parseImportedAnnotationsJson(await file.text(), doc.totalPages, doc)
+    if (docSummary?.docId !== doc.docId) return
+    if (!incoming.annotations.length && !incoming.bookmarks.length) {
+      throw new Error(t('未找到有效的批注或书签'))
+    }
+    const byId = new Map(annotations.map(a => [a.id, a]))
+    const byPage = new Map(bookmarks.map(b => [b.page, b]))
+    const annConflicts = incoming.annotations.filter(a => byId.has(a.id) && !equalRecords(a, byId.get(a.id)))
+    const bmConflicts = incoming.bookmarks.filter(b => byPage.has(b.page) && !equalRecords(b, byPage.get(b.page)))
+    const conflicts = [...annConflicts, ...bmConflicts]
+    const pages = [...new Set(conflicts.map(c => c.page))]
+    const newAnn = incoming.annotations.filter(a => !byId.has(a.id)).length
+    const newBm = incoming.bookmarks.filter(b => !byPage.has(b.page)).length
+    const overwrite = $<HTMLInputElement>('import-overwrite')
+    overwrite.checked = false
+    $('import-overwrite-row').hidden = !conflicts.length
+    refreshImportDetails = () => {
+      $('import-details').textContent = [
+        incoming.verified ? t('已核对 PDF 指纹。') : t('旧备份缺少指纹，无法验证来源，请确认属于当前 PDF。'),
+        t('目标文件：{0}', doc.fileName || doc.title),
+        t('新增 {0} 条批注、{1} 个书签。跳过无效或重复项 {2} 个。', newAnn, newBm, incoming.skipped),
+        conflicts.length ? t('冲突 {0} 项，涉及第 {1} 页。', conflicts.length,
+          pages.slice(0, 15).join(language === 'en' ? ', ' : '、') + (pages.length > 15 ? '…' : '')) : '',
+        t('合并后可使用撤销恢复批注与书签。')
+      ].filter(Boolean).join('\n')
+    }
+    refreshImportDetails()
+    importDialog.returnValue = ''
+    const decision = new Promise<void>(resolve => importDialog.addEventListener('close', () => resolve(), { once: true }))
+    try {
+      importDialog.showModal()
+      await decision
+    } finally {
+      refreshImportDetails = undefined
+    }
+    if (importDialog.returnValue !== 'merge' || docSummary?.docId !== doc.docId) return
+    if (!equalRecords([...byId.values()], annotations) || !equalRecords([...byPage.values()], bookmarks)) {
+      throw new Error(t('预览期间记录发生变化，请重新导入'))
+    }
+    for (const a of incoming.annotations) if (overwrite.checked || !byId.has(a.id)) byId.set(a.id, a)
+    for (const b of incoming.bookmarks) if (overwrite.checked || !byPage.has(b.page)) byPage.set(b.page, b)
+    if (!newAnn && !newBm && !(overwrite.checked && conflicts.length)) {
+      showToast(t('没有需要合并的记录。'))
       return
     }
     pushUndoSnapshot()
-    const byId = new Map(annotations.map((a) => [a.id, a]))
-    for (const item of incomingAnnots) {
-      byId.set(item.id, item)
-    }
     annotations = [...byId.values()]
-
-    const bmByPage = new Map(bookmarks.map((b) => [b.page, b]))
-    for (const bm of incomingBookmarks) {
-      bmByPage.set(bm.page, bm)
-    }
-    bookmarks = [...bmByPage.values()].sort((a, b) => a.page - b.page)
-
-    for (const slot of pageSlots) {
-      renderAnnotationsOnSlot(slot)
-    }
-    updateProgressUI()
-    if (drawerOpen) {
-      renderDrawerContent()
-    }
-    setSaveIndicator('saving')
-    lastLocalStorageWriteAt = Date.now()
-    const res = await persistDocAnnotations(docSummary.docId, annotations, bookmarks)
-    if (res?.summary) {
-      docSummary = res.summary
-    }
-    setSaveIndicator('saved')
-    const skippedSuffix = skipped > 0 ? `（已跳过 ${skipped} 条无效或越界记录）` : ''
-    showToast(
-      `已导入合并 ${incomingAnnots.length} 条批注与 ${incomingBookmarks.length} 个书签！${skippedSuffix}`
-    )
-  } catch {
-    showToast('导入失败：JSON 格式无效。')
+    bookmarks = [...byPage.values()].sort((a, b) => a.page - b.page)
+    redrawRecords()
+    if (await saveRecords()) showToast(t('批注与书签已合并。'), {
+      actionLabel: t('撤销'), onAction: () => void performUndo()
+    })
+  } catch (err) {
+    showToast(t('导入失败：{0}', err instanceof Error ? err.message : String(err)))
   }
 })
 
@@ -2857,7 +3186,42 @@ window.addEventListener('resize', () => {
   }, 140)
 })
 
+function setImmersive(enabled: boolean) {
+  if (immersive === enabled) return
+  immersive = enabled
+  if (enabled) {
+    if (!searchBarEl.hidden) closeSearchBar()
+    exportMenuEl.hidden = true
+    setActiveTool('select')
+    thumbnails?.destroy()
+    thumbnails = null
+  } else if (document.fullscreenElement === shellEl) {
+    void document.exitFullscreen().catch(() => undefined)
+  }
+  shellEl.classList.toggle('immersive', enabled)
+  readingControls.hidden = !enabled
+  if (!enabled && drawerOpen) renderDrawerContent()
+  if (zoomMode !== 'custom') rebuildPageLayout(true)
+  viewportScrollEl.focus({ preventScroll: true })
+}
+
+$('btn-immersive').onclick = () => setImmersive(true)
+$('btn-exit-immersive').onclick = () => setImmersive(false)
+btnFullscreen.hidden = !document.fullscreenEnabled
+btnFullscreen.onclick = async () => {
+  try {
+    if (document.fullscreenElement === shellEl) await document.exitFullscreen()
+    else await shellEl.requestFullscreen()
+  } catch {
+    showToast(t('当前宿主不支持全屏，可继续使用沉浸阅读。'))
+  }
+}
+document.addEventListener('fullscreenchange', () => {
+  btnFullscreen.textContent = document.fullscreenElement === shellEl ? t('退出全屏') : t('全屏')
+})
+
 document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented || importDialog.open || e.isComposing) return
   const target = e.target as HTMLElement | null
   const inEditable =
     target instanceof HTMLInputElement ||
@@ -2881,12 +3245,18 @@ document.addEventListener('keydown', (e) => {
     void manualFlushAllSaves(true)
     return
   }
+  if (!noteModalBackdrop.hidden) return
   if (mod && e.key.toLowerCase() === 'f') {
     e.preventDefault()
     openSearchBar()
     return
   }
 
+  if (!inEditable && e.altKey && !mod && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    e.preventDefault()
+    moveHistory(e.key === 'ArrowLeft' ? 'back' : 'forward')
+    return
+  }
   if (!inEditable && mod && e.key.toLowerCase() === 'z') {
     e.preventDefault()
     if (e.shiftKey) {
@@ -2919,6 +3289,20 @@ document.addEventListener('keydown', (e) => {
     return
   }
 
+  if (e.key.toLowerCase() === 'i' && !e.repeat) {
+    e.preventDefault()
+    setImmersive(!immersive)
+    return
+  }
+  if (e.key === 'Escape' && selectionPopoverEl.hidden) {
+    if (immersive) { setImmersive(false); return }
+    if (!searchBarEl.hidden) { closeSearchBar(); return }
+  }
+  if (immersive && e.key.toLowerCase() === 'b') {
+    setImmersive(false)
+    setDrawer(true)
+    return
+  }
   switch (e.key.toLowerCase()) {
     case 'v':
       setActiveTool('select')
@@ -2960,28 +3344,28 @@ document.addEventListener('keydown', (e) => {
       const hasHorizOverflow = viewportScrollEl.scrollWidth > viewportScrollEl.clientWidth + 4
       if (!hasHorizOverflow && currentPage > 1) {
         e.preventDefault()
-        scrollToPagePosition(currentPage - 1, 0, false)
+        navigateTo(currentPage - 1, 0, false)
       }
       break
     }
     case 'pageup':
       if (currentPage > 1) {
         e.preventDefault()
-        scrollToPagePosition(currentPage - 1, 0, false)
+        navigateTo(currentPage - 1, 0, false)
       }
       break
     case 'arrowright': {
       const hasHorizOverflow = viewportScrollEl.scrollWidth > viewportScrollEl.clientWidth + 4
       if (!hasHorizOverflow && pdfDoc && currentPage < pdfDoc.numPages) {
         e.preventDefault()
-        scrollToPagePosition(currentPage + 1, 0, false)
+        navigateTo(currentPage + 1, 0, false)
       }
       break
     }
     case 'pagedown':
       if (pdfDoc && currentPage < pdfDoc.numPages) {
         e.preventDefault()
-        scrollToPagePosition(currentPage + 1, 0, false)
+        navigateTo(currentPage + 1, 0, false)
       }
       break
   }
@@ -3004,7 +3388,31 @@ async function loadPdfFromBytes(
 ): Promise<void> {
   centerStateEl.hidden = false
   passwordFormEl.hidden = true
-  centerStateTextEl.textContent = '正在解析 PDF 文档…'
+  centerStateTextEl.textContent = t('正在解析 PDF 文档…')
+  if (saving) await saving
+  if (progressSaveTimer) clearTimeout(progressSaveTimer)
+  progressSaveTimer = null
+  savedData = null
+  docSummary = null
+  refreshRequested = false
+  jumpHistory = new JumpHistory()
+  updateHistoryButtons()
+  thumbnails?.destroy()
+  thumbnails = null
+  outlineItems = []
+  collapsedChapters.clear()
+  inputOutline.value = ''
+  lastChapter = -1
+  resetSearch()
+  inputSearch.value = ''
+  searchBarEl.hidden = true
+  if (beforeSearch && activeDrawerTab === 'results') {
+    drawerOpen = beforeSearch.open
+    activeDrawerTab = beforeSearch.tab
+    sideDrawerEl.hidden = !drawerOpen
+  }
+  beforeSearch = null
+  if (drawerOpen) drawerContentEl.replaceChildren()
   isExternalReloadPending = isExternalReload
   hasPendingPdfDiskSave = false
 
@@ -3030,6 +3438,8 @@ async function loadPdfFromBytes(
 
   try {
     const settings = await orca.settings.get()
+    updateLanguage(settings.language)
+    centerStateTextEl.textContent = t('正在解析 PDF 文档…')
     if (typeof settings.defaultHighlightColor === 'string') {
       const c = settings.defaultHighlightColor as AnnotationColor
       if (COLOR_KEYS.includes(c)) {
@@ -3076,8 +3486,8 @@ async function loadPdfFromBytes(
       passwordFormEl.hidden = false
       centerStateTextEl.textContent =
         pwdErr.code === PasswordResponses.INCORRECT_PASSWORD
-          ? '密码不正确，请重新输入 PDF 打开密码：'
-          : '此 PDF 受密码保护，请输入打开密码：'
+          ? t('密码不正确，请重新输入 PDF 打开密码：')
+          : t('此 PDF 受密码保护，请输入打开密码：')
       inputPdfPassword.value = ''
       setTimeout(() => inputPdfPassword.focus(), 20)
       return
@@ -3090,7 +3500,9 @@ async function loadPdfFromBytes(
     .getMetadata()
     .catch((): { info: PDFMetadataInfo; metadata: unknown } => ({ info: {}, metadata: null }))
   const resolved = await resolveOpenedPdf({
+    locale: orca.locale,
     sha256: currentSha256,
+    ...(displayPrep.embedded.length ? { embedded: displayPrep.embedded } : {}),
     pdfFingerprint: loadedDoc.fingerprints?.[0] || undefined,
     metadataTitle: meta.info?.Title,
     metadataAuthor: meta.info?.Author,
@@ -3098,6 +3510,7 @@ async function loadPdfFromBytes(
   })
 
   docSummary = resolved.summary
+  savedData = cleanJson(resolved.data)
   annotations = resolved.data.annotations
   bookmarks = resolved.data.bookmarks
   undoStack.length = 0
@@ -3200,7 +3613,7 @@ async function loadPdfFromBytes(
     if (jump.annotationId) {
       const targetAnn = annotations.find((a) => a.id === jump.annotationId)
       if (targetAnn) {
-        jumpToAnnotation(targetAnn)
+        jumpToAnnotation(targetAnn, false)
       }
     }
   } else if (
@@ -3212,9 +3625,9 @@ async function loadPdfFromBytes(
     const savedRatio = docSummary.scrollRatio
     scrollToPagePosition(savedPage, savedRatio, false)
     const pct = computeProgressPercent(docSummary)
-    showToast(`已自动恢复至上次阅读位置：第 ${savedPage} / ${loadedDoc.numPages} 页 (${pct}%)`, {
-      actionLabel: '回到第 1 页',
-      onAction: () => scrollToPagePosition(1, 0, true)
+    showToast(t('已自动恢复至上次阅读位置：第 {0} / {1} 页 ({2}%)', savedPage, loadedDoc.numPages, pct), {
+      actionLabel: t('回到第 1 页'),
+      onAction: () => navigateTo(1, 0, true)
     })
   } else {
     currentPage = 1
@@ -3222,7 +3635,9 @@ async function loadPdfFromBytes(
     updateProgressUI()
   }
 
+  setDrawer(drawerOpen)
   void loadPdfOutline(loadedDoc).then((items) => {
+    if (pdfDoc !== loadedDoc) return
     outlineItems = items
     if (drawerOpen && activeDrawerTab === 'outline') {
       renderDrawerContent()
@@ -3230,12 +3645,66 @@ async function loadPdfFromBytes(
   })
 }
 
+function updateLanguage(value: unknown): void {
+  preference = languageSetting(value)
+  selectLanguage.value = preference
+  const next = resolveLanguage(preference, orca.locale)
+  if (language === next) return
+  applyLanguage(next)
+  refreshImportDetails?.()
+  toastBannerEl.hidden = true
+  applyReadingThemeUI()
+  for (const dot of shellEl.querySelectorAll<HTMLButtonElement>('.color-dot[data-color]')) {
+    dot.title = colorLabelFor(dot.dataset.color as AnnotationColor, language)
+    dot.setAttribute('aria-label', dot.title)
+  }
+  setSaveIndicator(saveStatusPill.classList.contains('error') ? 'error' : saving ? 'saving' : 'saved')
+  btnFullscreen.textContent = document.fullscreenElement === shellEl ? t('退出全屏') : t('全屏')
+  if (!passwordFormEl.hidden) centerStateTextEl.textContent = t('此 PDF 受密码保护，请输入打开密码：')
+  if (!pdfDoc) return
+  if (inputSearch.value.trim()) updateSearchStatus()
+  else searchStatusEl.textContent = t('输入关键词')
+  updateProgressUI()
+  for (const slot of pageSlots) {
+    if (slot.annotLayerEl.childElementCount) renderAnnotationsOnSlot(slot)
+    for (const link of slot.linkLayerEl.querySelectorAll('a')) {
+      link.title = link.getAttribute('href') === '#' ? t('跳转到文档内目标位置') : t('打开链接：{0}', link.href)
+    }
+  }
+  if (drawerOpen && !immersive) renderDrawerContent()
+  if (editingAnnotationId) {
+    const ann = annotations.find(item => item.id === editingAnnotationId)
+    if (ann) noteModalHeading.textContent = annotationKindLabel(ann.kind, language) + ' · ' + t('第 {0} 页', ann.page)
+    btnToggleMdPicker.textContent = mdPickerPanel.hidden ? t('选择 MD ▾') : t('收起 MD ▴')
+    if (selectMdHeading.options[0]) selectMdHeading.options[0].textContent = t('文件末尾')
+    if (!mdPickerPanel.hidden) renderMdFilePickerList()
+    if (modalMode === 'preview') setModalMode('preview')
+  }
+  if (zoomMode !== 'custom') rebuildPageLayout(true)
+}
+
+selectLanguage.onchange = async () => {
+  const value = languageSetting(selectLanguage.value)
+  try {
+    await orca.settings.set('language', value)
+    updateLanguage(value)
+  } catch {
+    selectLanguage.value = preference
+    showToast(t('无法保存语言设置。'))
+  }
+}
+
 async function boot(): Promise<void> {
+  updateLanguage(await orca.settings.get('language').catch(() => 'auto'))
+  orca.settings.onDidChange?.(async ({ key }) => {
+    if (key === 'language') updateLanguage(await orca.settings.get(key))
+  })
   orca.on('theme', () => {
     applyReadingThemeUI()
   })
 
-  orca.on('editor.flush', () => {
+  orca.on('editor.flush', async () => {
+    if (saving) await saving
     hasPendingPdfDiskSave = false
   })
 
@@ -3244,26 +3713,8 @@ async function boot(): Promise<void> {
       if (!docSummary || change.key !== docStorageKey(docSummary.docId)) {
         return
       }
-      // Ignore echoes immediately following our own write
-      if (Date.now() - lastLocalStorageWriteAt < 800) {
-        return
-      }
-      const targetDocId = docSummary.docId
-      void orca.storage.get(change.key).then((raw) => {
-        if (!docSummary || docSummary.docId !== targetDocId) {
-          return
-        }
-        const next = parseDocAnnotations(targetDocId, raw)
-        annotations = next.annotations
-        bookmarks = next.bookmarks
-        for (const slot of pageSlots) {
-          renderAnnotationsOnSlot(slot)
-        }
-        updateProgressUI()
-        if (drawerOpen && (activeDrawerTab === 'annotations' || activeDrawerTab === 'bookmarks')) {
-          renderDrawerContent()
-        }
-      })
+      refreshRequested = true
+      void refreshRecords()
     })
   }
 
@@ -3287,7 +3738,7 @@ async function boot(): Promise<void> {
           return
         }
       }
-      scrollToPagePosition(payload.page, payload.scrollRatio ?? 0, true)
+      navigateTo(payload.page, payload.scrollRatio ?? 0, true)
     })
   }
 
@@ -3306,7 +3757,7 @@ async function boot(): Promise<void> {
     })
   } catch (err) {
     centerStateEl.hidden = false
-    centerStateTextEl.textContent = `无法打开此 PDF 文件：${err instanceof Error ? err.message : String(err)}`
+    centerStateTextEl.textContent = t('无法打开此 PDF 文件：{0}', err instanceof Error ? err.message : String(err))
   }
 }
 

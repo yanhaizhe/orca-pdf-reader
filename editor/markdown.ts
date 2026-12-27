@@ -1,3 +1,4 @@
+import { t } from './locale'
 // Lightweight, zero-dependency, XSS-safe Markdown-to-DOM renderer for annotation comments.
 // Uses pure DOM construction (never innerHTML) with a fast plain-text path and linear scanning.
 import { hasMarkdownSyntax } from '../src/md-utils'
@@ -239,14 +240,14 @@ export function applyMarkdownFormatToTextarea(
 
   switch (action) {
     case 'bold': {
-      const inner = selected || '加粗内容'
+      const inner = selected || t('加粗内容')
       replacement = `**${inner}**`
       nextStart = start + 2
       nextEnd = nextStart + inner.length
       break
     }
     case 'italic': {
-      const inner = selected || '斜体内容'
+      const inner = selected || t('斜体内容')
       replacement = `*${inner}*`
       nextStart = start + 1
       nextEnd = nextStart + inner.length
@@ -268,7 +269,7 @@ export function applyMarkdownFormatToTextarea(
       break
     }
     case 'list': {
-      const inner = selected || '列表项'
+      const inner = selected || t('列表项')
       replacement = inner
         .split('\n')
         .map((l) => `- ${l}`)
@@ -278,7 +279,7 @@ export function applyMarkdownFormatToTextarea(
       break
     }
     case 'task': {
-      const inner = selected || '待办事项'
+      const inner = selected || t('待办事项')
       replacement = inner
         .split('\n')
         .map((l) => `- [ ] ${l}`)
@@ -288,7 +289,7 @@ export function applyMarkdownFormatToTextarea(
       break
     }
     case 'quote': {
-      const inner = selected || '引用内容'
+      const inner = selected || t('引用内容')
       replacement = inner
         .split('\n')
         .map((l) => `> ${l}`)
@@ -298,7 +299,7 @@ export function applyMarkdownFormatToTextarea(
       break
     }
     case 'link': {
-      const inner = selected || '链接文字'
+      const inner = selected || t('链接文字')
       replacement = `[${inner}](https://)`
       nextStart = start + inner.length + 3
       nextEnd = nextStart + 8

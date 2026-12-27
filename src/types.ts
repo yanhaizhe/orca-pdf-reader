@@ -1,3 +1,4 @@
+import { translator, type Language, type Message } from './i18n'
 // Shared data structures and pure utilities for PDF Reader & Annotator (editor, panel, and worker).
 
 export type AnnotationColor = 'yellow' | 'green' | 'blue' | 'pink' | 'purple'
@@ -92,11 +93,13 @@ export type PdfAnnotation =
 export interface PdfBookmark {
   id: string
   page: number
-  label: string
+  label: string // Empty labels use the localized page number at display time.
   createdAt: number
 }
 
 export interface DocAnnotationsData {
+  revision?: number
+  deletedAnnotationIds?: string[]
   docId: string
   bookmarks: PdfBookmark[]
   annotations: PdfAnnotation[]
@@ -170,7 +173,7 @@ export const docStorageKey = (docId: string): string => `pdfReader.doc.${docId}`
 export const ANNOTATION_COLORS: Record<
   AnnotationColor,
   {
-    label: string
+    label: Message
     hex: string
     rgb: [number, number, number]
     fillRgba: string
@@ -255,6 +258,8 @@ export function parseDocAnnotations(docId: string, raw: unknown): DocAnnotations
   const obj = raw as Partial<DocAnnotationsData>
   return {
     docId,
+    revision: typeof obj.revision === 'number' ? obj.revision : 0,
+    deletedAnnotationIds: Array.isArray(obj.deletedAnnotationIds) ? obj.deletedAnnotationIds : [],
     bookmarks: Array.isArray(obj.bookmarks) ? obj.bookmarks : [],
     annotations: Array.isArray(obj.annotations) ? obj.annotations : []
   }
@@ -309,8 +314,19 @@ export function computeProgressPercent(doc: Pick<DocSummary, 'currentPage' | 'to
   return Math.min(100, Math.max(1, Math.round((clamped / doc.totalPages) * 100)))
 }
 
-export function formatReadingDuration(totalSeconds: number): string {
+export function colorLabelFor(color: AnnotationColor, language: Language): string {
+  const label = ANNOTATION_COLORS[color]?.label
+  return label ? translator(language)(label) : color
+}
+
+export function formatReadingDuration(totalSeconds: number, language: Language = 'zh-CN'): string {
   const sec = Math.max(0, Math.floor(totalSeconds || 0))
+  if (language === 'en') {
+    if (sec < 60) return sec + 's'
+    if (sec < 3600) return Math.floor(sec / 60) + 'm'
+    const minutes = Math.floor(sec / 60) % 60
+    return Math.floor(sec / 3600) + 'h' + (minutes ? ' ' + minutes + 'm' : '')
+  }
   if (sec < 60) {
     return `${sec}秒`
   }
@@ -323,52 +339,58 @@ export function formatReadingDuration(totalSeconds: number): string {
   return remMins > 0 ? `${hours}小时${remMins}分` : `${hours}小时`
 }
 
-export function annotationKindLabel(kind: PdfAnnotation['kind']): string {
+export function annotationKindLabel(kind: PdfAnnotation['kind'], language: Language = 'zh-CN'): string {
+  const t = translator(language)
   switch (kind) {
     case 'highlight':
-      return '高亮'
+      return t('高亮')
     case 'underline':
-      return '下划线'
+      return t('下划线')
     case 'strikethrough':
-      return '删除线'
+      return t('删除线')
     case 'note':
-      return '便签'
+      return t('便签')
     case 'area':
-      return '区域框选'
+      return t('区域框选')
     case 'ink':
-      return '手绘批注'
+      return t('手绘批注')
   }
 }
 
 /** Generates clean, structured Markdown reading notes for one document or multiple documents. */
 export function exportAnnotationsToMarkdown(
   doc: DocSummary,
-  data: DocAnnotationsData
+  data: DocAnnotationsData,
+  language: Language = 'zh-CN'
 ): string {
-  const title = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
+  const t = translator(language)
+  const sep = language === 'en' ? ': ' : '：'
+  const title = doc.customTitle || doc.fileName || doc.title || t('PDF 文档')
   const pct = computeProgressPercent(doc)
   const lines: string[] = [
-    `# 📖 ${title} — 阅读笔记`,
+    '# 📖 ' + title + ' — ' + t('阅读笔记'),
     '',
-    `- **阅读进度**：第 ${doc.currentPage} / ${doc.totalPages} 页（${pct}%，最远读至第 ${doc.furthestPage} 页）`,
-    `- **累计阅读**：${formatReadingDuration(doc.totalReadingSeconds)}`,
-    ...(doc.relativePath ? [`- **工作区路径**：\`${doc.relativePath}\``] : []),
-    `- **批注数量**：${data.annotations.length} 条 · **书签**：${data.bookmarks.length} 个`,
+    '- **' + t('阅读进度') + '**' + sep +
+      t('第 {0} / {1} 页（{2}%，最远读至第 {3} 页）', doc.currentPage, doc.totalPages, pct, doc.furthestPage),
+    '- **' + t('累计阅读') + '**' + sep + formatReadingDuration(doc.totalReadingSeconds, language),
+    ...(doc.relativePath ? ['- **' + t('工作区路径') + '**' + sep + '`' + doc.relativePath + '`'] : []),
+    '- **' + t('批注数量') + '**' + sep + t('{0} 条 · **书签**：{1} 个', data.annotations.length, data.bookmarks.length),
     ''
   ]
 
   if (data.bookmarks.length > 0) {
-    lines.push('## 🔖 书签', '')
+    lines.push('## 🔖 ' + t('书签'), '')
     const sortedBookmarks = [...data.bookmarks].sort((a, b) => a.page - b.page)
     for (const bm of sortedBookmarks) {
-      lines.push(`- **第 ${bm.page} 页**：${bm.label || `第 ${bm.page} 页`}`)
+      const page = t('第 {0} 页', bm.page)
+      lines.push('- **' + page + '**' + (bm.label ? sep + bm.label : ''))
     }
     lines.push('')
   }
 
-  lines.push('## ✍️ 批注与摘录', '')
+  lines.push('## ✍️ ' + t('批注与摘录'), '')
   if (data.annotations.length === 0) {
-    lines.push('_暂无批注。_', '')
+    lines.push('_' + t('暂无批注。') + '_', '')
     return lines.join('\n')
   }
 
@@ -379,10 +401,10 @@ export function exportAnnotationsToMarkdown(
   for (const ann of sorted) {
     if (ann.page !== currentPage) {
       currentPage = ann.page
-      lines.push(`### 第 ${currentPage} 页`, '')
+      lines.push('### ' + t('第 {0} 页', currentPage), '')
     }
-    const colorName = ANNOTATION_COLORS[ann.color]?.label ?? ann.color
-    const kindName = annotationKindLabel(ann.kind)
+    const colorName = colorLabelFor(ann.color, language)
+    const kindName = annotationKindLabel(ann.kind, language)
     if (
       ann.kind === 'highlight' ||
       ann.kind === 'underline' ||
@@ -399,12 +421,12 @@ export function exportAnnotationsToMarkdown(
       lines.push(`- **[${kindName} · ${colorName}]**${ann.comment.trim() ? ` ${ann.comment.trim()}` : ''}`)
     } else {
       lines.push(
-        `- **[${kindName} · ${colorName}]** ${ann.comment.trim() || '（无文字备注）'}`
+        `- **[${kindName} · ${colorName}]** ${ann.comment.trim() || t('（无文字备注）')}`
       )
     }
     if (ann.linkedMd?.relativePath) {
       const headingPart = ann.linkedMd.heading ? ` (§ ${ann.linkedMd.heading})` : ''
-      lines.push(`  - 🔗 关联笔记：\`${ann.linkedMd.relativePath}\`${headingPart}`)
+      lines.push('  - 🔗 ' + t('关联笔记') + sep + '`' + ann.linkedMd.relativePath + '`' + headingPart)
     }
     lines.push('')
   }

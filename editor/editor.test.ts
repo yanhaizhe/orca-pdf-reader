@@ -1,5 +1,6 @@
 // Tests for custom editor PDF annotation baking (ISO 32000 /Annots idempotency + Unicode Chinese comments)
 // and Orca `contentKind: "bytes"` document edit synchronization.
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { assert, mockEditorHost, test } from 'orca/testing'
 import {
@@ -16,8 +17,10 @@ import {
   extractMarkdownHeadings,
   formatAnnotationExcerptForMd,
   hasMarkdownSyntax,
-  insertMarkdownSnippet
+  insertMarkdownSnippet,
+  syncMarkdownExcerpt
 } from '../src/md-utils'
+import { resolveLanguage, translator } from '../src/i18n'
 import type { PdfAnnotation } from '../src/types'
 import {
   computeWheelZoomScale,
@@ -32,6 +35,7 @@ import {
   TextEncodedStandardFontDataFactory
 } from './pdf-assets'
 import { bakeAnnotationsIntoPdf, stripOrcaAnnotationsForDisplay } from './pdf-bake'
+import { JumpHistory, activeChapter, visibleChapters } from './navigation'
 import { buildPageTextIndex, searchPageTextIndex } from './search'
 import {
   connectPdfBytesDocument,
@@ -170,6 +174,13 @@ test('bakes all 6 annotation types into standard PDF /Annots with Chinese commen
   ]
 
   const firstBaked = await bakeAnnotationsIntoPdf(baseBytes, initialAnnotations)
+  const recovered = await stripOrcaAnnotationsForDisplay(firstBaked)
+  // PDF coordinates are serialized at 0.01 pt precision.
+  const rounded = JSON.stringify(recovered.embedded, (_key, value) =>
+    typeof value === 'number' ? Number(value.toFixed(4)) : value)
+  assert.deepEqual(JSON.parse(rounded), initialAnnotations)
+  const protectedCopy = await bakeAnnotationsIntoPdf(firstBaked, [], [])
+  assert.equal((await stripOrcaAnnotationsForDisplay(protectedCopy)).embedded.length, 6)
   const reloaded1 = await PDFDocument.load(firstBaked)
   const p1 = countPageAnnots(reloaded1, 0)
   const p2 = countPageAnnots(reloaded1, 1)
@@ -280,6 +291,16 @@ test('persists highlights and notes across close/reopen under strict z.json() IP
       totalPages: 20
     })
     assertStrictJsonValue(opened1, 'resolveOpenedPdf.output')
+    const source = { summary: opened1.summary, version: 1, bookmarks: [] }
+    const parse = (summary: unknown) =>
+      parseImportedAnnotationsJson(JSON.stringify({ ...source, summary }), 20, opened1.summary)
+    assert.equal(parse(source.summary).verified, true)
+    assert.equal(parse(undefined).verified, false)
+    for (const summary of [{ sha256: 'wrong' }, { ...source.summary, totalPages: 15 }]) {
+      let rejected = false
+      try { parse(summary) } catch { rejected = true }
+      assert.ok(rejected)
+    }
 
     // 2. Save highlight + note with `bookmarks` passed as `undefined` (exact bug scenario!)
     await persistDocAnnotations(
@@ -432,6 +453,17 @@ test('bakes annotations accurately with intrinsic /Rotate 90° and non-zero Crop
   // Display stripping removes only `orca:` annotations while preserving external annotations!
   const stripped = await stripOrcaAnnotationsForDisplay(baked)
   assert.equal(stripped.strippedCount, 1)
+  const recovered = stripped.embedded[0]
+  assert.ok(recovered.kind === 'highlight')
+  if (recovered.kind === 'highlight') {
+    assert.equal(recovered.quote, 'Rotated text')
+    assert.ok(Math.abs(recovered.rects[0].y - 0.2) < 0.00001)
+  }
+  orcaDict.delete(PDFName.of('OrcaQuote'))
+  orcaDict.delete(PDFName.of('OrcaCreated'))
+  orcaDict.delete(PDFName.of('OrcaUpdated'))
+  const legacy = await stripOrcaAnnotationsForDisplay(await loaded.save({ useObjectStreams: false }))
+  assert.equal(legacy.embedded[0].comment, '旋转页测试')
   const displayDoc = await PDFDocument.load(stripped.bytes)
   const displayAnnots = countPageAnnots(displayDoc, 0)
   assert.equal(displayAnnots.count, 1)
@@ -605,4 +637,82 @@ test('parses Markdown headings, inserts snippets under target sections, and vali
   assert.equal(imported.annotations[0].linkedMd?.relativePath, 'notes/paper.md')
   assert.equal(imported.annotations[0].linkedMd?.heading, 'Architecture')
   assert.equal(imported.annotations[1].linkedMd, undefined)
+})
+
+test('search normalizes CJK line wraps and English line-end hyphens without losing rectangles', () => {
+  const viewport = {
+    width: 500, height: 650,
+    convertToViewportPoint: (x: number, y: number): [number, number] => [x, 650 - y]
+  }
+  const items = ['机器', '学习', 'Multi-', 'modal systems'].map((str, i) => ({
+    str, width: 8 * str.length, height: 12, transform: [12, 0, 0, 12, 50, 580 - i * 24],
+    dir: 'ltr', fontName: 'font', hasEOL: true
+  }))
+  const index = buildPageTextIndex(4, viewport, { items, styles: {} })
+  for (const query of ['机器学习', 'multimodal']) {
+    const hits = searchPageTextIndex(index, query)
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].rects.length, 2)
+    assert.equal(index.displayText.slice(hits[0].start, hits[0].end).toLowerCase(), query)
+  }
+})
+
+test('history preserves page offsets, ignores identical jumps and clears abandoned forward branches', () => {
+  const history = new JumpHistory()
+  const first = { page: 1, ratio: 0.4, horizontal: 0.3 }
+  const second = { page: 8, ratio: 0.2, horizontal: 0.3 }
+  history.record(first, first)
+  assert.equal(history.canBack, false)
+  history.record(first, second)
+  assert.deepEqual(history.move('back', second), first)
+  assert.deepEqual(history.move('forward', first), second)
+  history.move('back', second)
+  history.record(first, { ...first, ratio: 0.8 })
+  assert.equal(history.canForward, false)
+  assert.deepEqual(history.move('back', first), first)
+})
+
+test('outline filtering keeps ancestors without discarding the collapsed state', () => {
+  const items = [
+    { parent: -1, page: 1, title: 'A', depth: 0, hasChildren: true },
+    { parent: 0, page: 2, title: 'B', depth: 1, hasChildren: true },
+    { parent: 1, page: 4, title: 'Deep', depth: 2, hasChildren: false },
+    { parent: -1, page: 6, title: 'C', depth: 0, hasChildren: false }
+  ]
+  const collapsed = new Set([0])
+  assert.deepEqual(visibleChapters(items, collapsed, 'deep'), [0, 1, 2])
+  assert.deepEqual(visibleChapters(items, collapsed, ''), [0, 3])
+  assert.equal(activeChapter(items, 5), 2)
+  assert.equal(activeChapter(items, 6), 3)
+})
+
+test('language fallback, explicit choices and literal user text', () => {
+  assert.equal(resolveLanguage('auto', 'zh_Hant_TW'), 'zh-CN')
+  assert.equal(resolveLanguage(null, 'en-US'), 'en')
+  assert.equal(resolveLanguage('auto'), 'zh-CN')
+  assert.equal(resolveLanguage('en', 'zh-CN'), 'en')
+  assert.equal(resolveLanguage('zh-CN', 'en'), 'zh-CN')
+  assert.equal(translator('en')('《{0}》', '阅读进度 {1}'), '“阅读进度 {1}”')
+})
+
+test('changing languages updates one linked excerpt without translating user text', () => {
+  const digest = (value: string) => createHash('sha256').update(value).digest('hex')
+  const doc = { docId: 'demo', title: '我的论文' }
+  const ann: PdfAnnotation = {
+    id: 'n1', kind: 'note', page: 4, color: 'green', point: { x: 0.5, y: 0.5 },
+    comment: '高亮 {0}', createdAt: 1, updatedAt: 1
+  }
+  const zh = formatAnnotationExcerptForMd(doc, ann, 'zh-CN')
+  const en = formatAnnotationExcerptForMd(doc, ann, 'en')
+  const first = syncMarkdownExcerpt('# 笔记', zh, digest)
+  const next = syncMarkdownExcerpt(first, en, digest)
+  assert.ok(next.startsWith('# 笔记'))
+  assert.ok(next.includes('“我的论文” · Page 4'))
+  assert.ok(next.includes('高亮 {0}'))
+  assert.equal(next.split('<!-- orca-pdf:demo:p4:n1 -->').length, 2)
+  assert.equal(syncMarkdownExcerpt(next, zh, digest), first)
+  const legacy = '# 笔记\n\n' + zh + '\n'
+  assert.equal(syncMarkdownExcerpt(legacy, en, digest, undefined, zh, 'en'), next)
+  assert.throws(() => syncMarkdownExcerpt(legacy.replace('高亮', '手工修改'), en, digest, undefined, zh, 'en'),
+    /edited manually/)
 })

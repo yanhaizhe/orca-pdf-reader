@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { diffDoc } from './changes'
 import * as workerMain from './worker'
 
 const SAMPLE_HASH_1 = '1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff'
@@ -221,6 +222,33 @@ test('lists workspace Markdown files lazily, reads headings, appends safely, and
     assert.ok(updatedText.indexOf('> Quoted theorem') > updatedText.indexOf('## Method'))
     assert.ok(updatedText.indexOf('> Quoted theorem') < updatedText.indexOf('## Results'))
 
+    const sync = (comment: string) => worker.request('pdf.appendToMd', {
+      relativePath: 'notes.md', heading: 'Method',
+      content: '> Quoted theorem\n\n' + comment + '\n<!-- orca-pdf:doc1:p3:a1 -->'
+    })
+    assert.ok((await sync('first')).written)
+    assert.ok((await sync('second')).written)
+    const synced = await readFile(join(wsDir, 'notes.md'), 'utf8')
+    assert.equal(synced.split('<!-- orca-pdf:doc1:p3:a1 -->').length, 2)
+    assert.ok(!synced.includes('first') && synced.includes('second'))
+    const manual = synced.replace('second', 'Hand edited')
+    await writeFile(join(wsDir, 'notes.md'), manual, 'utf8')
+    assert.equal((await sync('third')).written, false)
+    assert.equal(await readFile(join(wsDir, 'notes.md'), 'utf8'), manual)
+
+    const legacyExcerpt = '> Initial quote\n\nold\n<!-- orca-pdf:doc2:p1:ref -->'
+    await writeFile(join(wsDir, 'legacy.md'), '# Notes\r\n' +
+      legacyExcerpt.replace(/\n/g, '\r\n') + '\r\n\r\nKeep me.\r\n', 'utf8')
+    const migrated = await worker.request('pdf.appendToMd', {
+      relativePath: 'legacy.md',
+      previousContent: legacyExcerpt,
+      content: legacyExcerpt.replace('old', 'updated')
+    })
+    assert.ok(migrated.written)
+    const afterMigration = await readFile(join(wsDir, 'legacy.md'), 'utf8')
+    assert.ok(afterMigration.includes('updated\r\n') && !afterMigration.includes('old'))
+    assert.ok(afterMigration.endsWith('\r\n\r\nKeep me.\r\n'))
+
     // 4. Create new nested .md file when createIfMissing=true
     const createdRes = await worker.request('pdf.appendToMd', {
       workspaceId: 'ws-md',
@@ -254,4 +282,67 @@ test('lists workspace Markdown files lazily, reads headings, appends safely, and
   } finally {
     await rm(wsDir, { recursive: true, force: true })
   }
+})
+
+test('recovers embedded notes, merges stale edits and retains explicit deletions', async () => {
+  const host = mockHost({
+    capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write'],
+    results: { 'workspace.list': { workspaces: [], truncated: false } }
+  })
+  const worker = await mountWorker(workerMain, { host })
+  const pin = (id: string, comment = id) => ({
+    id, comment, page: 1, kind: 'note' as const, color: 'green' as const,
+    point: { x: 0.1, y: 0.4 }, createdAt: 1, updatedAt: 1
+  })
+  const open = () => worker.request('pdf.resolveDocument', {
+    sha256: SAMPLE_HASH_1, totalPages: 4, embedded: [pin('baked')]
+  })
+  const { data: base } = await open()
+  assert.equal(base.annotations.length, 1)
+  const { docId } = base
+  const save = (before: typeof base, annotations: typeof base.annotations) =>
+    worker.request('pdf.saveDocData', {
+      docId, changes: diffDoc(before, { ...before, annotations })
+    })
+  await save(base, [...base.annotations, pin('one')])
+  const both = await save(base, [...base.annotations, pin('two')])
+  assert.deepEqual(both.data.annotations.map(a => a.id), ['baked', 'one', 'two'])
+  await save(base, [])
+  const remaining = (await open()).data
+  assert.deepEqual(remaining.annotations.map(a => a.id), ['one', 'two'])
+  await save(remaining, [pin('one', 'update A'), pin('two')])
+  const conflict = await save(remaining, [pin('one', 'update B'), pin('two')])
+  assert.equal(conflict.conflicts, 1)
+  assert.deepEqual(conflict.data.annotations.map(a => a.comment), ['update A', 'two', 'update B'])
+  await worker.deactivate()
+})
+
+test('exports localized Markdown while preserving document titles and user notes', async () => {
+  const host = mockHost({ capabilities: ['storage:own', 'settings:own'] })
+  const worker = await mountWorker(workerMain, { host })
+  const input = { sha256: SAMPLE_HASH_1, metadataTitle: '我的论文', totalPages: 8 }
+  const { summary: { docId } } = await worker.request('pdf.resolveDocument', {
+    ...input, locale: 'en-US'
+  })
+  await worker.request('pdf.saveDocData', {
+    docId, bookmarks: [{ id: 'user', page: 2, label: '阅读进度', createdAt: 1 }], annotations: []
+  })
+  const en = await worker.request('pdf.exportMarkdown', { docId })
+  assert.ok(en.markdown.includes('我的论文 — Reading notes'))
+  assert.ok(en.markdown.includes('**Page 2**: 阅读进度'))
+  await worker.request('pdf.resolveDocument', { ...input, locale: 'zh-Hans' })
+  const zh = await worker.request('pdf.exportMarkdown', { docId })
+  assert.ok(zh.markdown.includes('我的论文 — 阅读笔记'))
+  assert.ok(zh.markdown.includes('**第 2 页**：阅读进度'))
+})
+
+test('an explicit language overrides the host locale for worker exports', async () => {
+  const host = mockHost({ settings: { language: 'en' } })
+  const worker = await mountWorker(workerMain, { host })
+  const { summary: { docId } } = await worker.request('pdf.resolveDocument', {
+    sha256: SAMPLE_HASH_2, metadataTitle: '论文', totalPages: 5, locale: 'zh-CN'
+  })
+  const { markdown } = await worker.request('pdf.exportMarkdown', { docId })
+  assert.ok(markdown.includes('论文 — Reading notes'))
+  assert.ok(markdown.includes('Page 1 of 5'))
 })

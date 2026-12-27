@@ -1,3 +1,4 @@
+import { translator, type Language } from './i18n'
 // Pure Markdown utilities shared across worker, editor, and panel:
 // heading extraction, section-aware insertion, excerpt formatting, and fast MD syntax detection.
 import type { DocSummary, MdHeadingItem, PdfAnnotation } from './types'
@@ -111,10 +112,13 @@ export function insertMarkdownSnippet(
 /** Formats a PDF highlight/annotation as a clean Markdown excerpt block for pasting or syncing into .md. */
 export function formatAnnotationExcerptForMd(
   doc: Pick<DocSummary, 'docId' | 'customTitle' | 'fileName' | 'title' | 'relativePath'>,
-  ann: PdfAnnotation
+  ann: PdfAnnotation,
+  language: Language = 'zh-CN'
 ): string {
-  const title = doc.customTitle || doc.fileName || doc.title || 'PDF 文档'
-  const sourceRef = doc.relativePath ? `\`${doc.relativePath}\`` : `《${title}》`
+  const t = translator(language)
+  const sep = language === 'en' ? ': ' : '：'
+  const title = doc.customTitle || doc.fileName || doc.title || t('PDF 文档')
+  const sourceRef = doc.relativePath ? `\`${doc.relativePath}\`` : t('《{0}》', title)
   const lines: string[] = []
 
   if (
@@ -128,9 +132,9 @@ export function formatAnnotationExcerptForMd(
       .join('\n')
     lines.push(quoted)
     lines.push('>')
-    lines.push(`> — 来源：${sourceRef} · 第 ${ann.page} 页`)
+    lines.push('> — ' + t('来源') + sep + sourceRef + ' · ' + t('第 {0} 页', ann.page))
   } else {
-    lines.push(`- **来源**：${sourceRef} · 第 ${ann.page} 页`)
+    lines.push('- **' + t('来源') + '**' + sep + sourceRef + ' · ' + t('第 {0} 页', ann.page))
   }
 
   if (ann.comment.trim()) {
@@ -139,4 +143,51 @@ export function formatAnnotationExcerptForMd(
   }
   lines.push(`<!-- orca-pdf:${doc.docId}:p${ann.page}:${ann.id} -->`)
   return lines.join('\n')
+}
+
+// Keep the v1.2.0 end marker so previously exported excerpts remain addressable.
+// The start marker records a digest of the last generated body, never user notes.
+export function syncMarkdownExcerpt(
+  existing: string, content: string, digest: (value: string) => string,
+  heading?: string, previousContent?: string, language: Language = 'zh-CN'
+): string {
+  const t = translator(language)
+  const eol = existing.includes('\r\n') ? '\r\n' : '\n'
+  const normalize = (s: string) => s.replace(/\r\n/g, '\n')
+  const snippet = normalize(content).trim()
+  const marker = snippet.match(/\n(<!-- orca-pdf:([\w.-]+:p\d+:[\w.:-]+) -->)$/)
+  if (!marker) {
+    if (snippet.includes('<!-- orca-pdf:')) throw new Error(t('摘录标识无效，已保留原文件。'))
+    return insertMarkdownSnippet(existing, content, heading)
+  }
+  const [, end, key] = marker
+  const prefix = '<!-- orca-pdf-start:' + key + ' '
+  const body = snippet.slice(0, -marker[0].length)
+  if (body.includes('<!-- orca-pdf')) throw new Error(t('摘录中包含保留标识，已取消同步。'))
+  const start = prefix + digest(body) + ' -->'
+  const block = [start, body, end].join('\n')
+  const text = normalize(existing)
+  const endAt = text.indexOf(end)
+  const startAt = text.indexOf(prefix)
+  let replaceAt = startAt
+  const conflict = () => new Error(t('摘录已被手动修改或存在重复标识，未覆盖原文。请打开 MD 核对。'))
+  if (endAt < 0) {
+    if (startAt >= 0) throw conflict()
+    return normalize(insertMarkdownSnippet(text, block, heading)).replace(/\n/g, eol)
+  }
+  if (endAt !== text.lastIndexOf(end)) throw conflict()
+  if (startAt < 0) {
+    // A legacy excerpt has no start marker. Only migrate an exact known copy.
+    const prev = normalize(previousContent ?? '').trim()
+    const beforeEnd = text.slice(0, endAt + end.length)
+    const found = [snippet, prev].find(s => s.endsWith(end) && beforeEnd.endsWith(s))
+    if (!found) throw conflict()
+    replaceAt = beforeEnd.length - found.length
+  } else {
+    const lineEnd = text.indexOf('\n', startAt)
+    if (lineEnd < 0 || lineEnd >= endAt || startAt !== text.lastIndexOf(prefix)) throw conflict()
+    const prior = text.slice(lineEnd + 1, endAt - 1)
+    if (text.slice(startAt, lineEnd) !== prefix + digest(prior) + ' -->') throw conflict()
+  }
+  return (text.slice(0, replaceAt) + block + text.slice(endAt + end.length)).replace(/\n/g, eol)
 }

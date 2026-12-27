@@ -847,6 +847,9 @@ textarea {
 .selection-popover {
   position: fixed;
   z-index: 80;
+  max-width: calc(100vw - 20px);
+  flex-wrap: wrap;
+  justify-content: center;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -1259,4 +1262,133 @@ textarea {
 
 .password-form[hidden] {
   display: none;
+}
+
+#import-dialog {
+  color: var(--pdf-fg);
+  background: var(--pdf-card);
+  border: 1px solid var(--pdf-border);
+  border-radius: 12px;
+  max-width: min(410px, 85vw);
+  padding: 20px;
+}
+#import-dialog::backdrop { background: rgb(0 0 0 / 44%); }
+#import-details { white-space: pre-line; overflow-wrap: anywhere; line-height: 1.8; }
+#import-dialog .note-modal-footer { margin-top: 18px; }
+
+/* Chapter navigation, previews and full-text results share one drawer. */
+[hidden] { display: none !important; }
+.toolbar-group { min-width: 0; flex-wrap: wrap; }
+.nav-arrow { font-size: 17px; padding: 0 4px; }
+.side-drawer { width: min(312px, 45vw); }
+@media (min-width: 821px) {
+  :lang(en) .side-drawer { width: min(376px, 45vw); }
+}
+.drawer-tabs { gap: 1px; flex-wrap: wrap; }
+.drawer-tab { flex: 1 0 auto; padding: 8px 4px; white-space: nowrap; }
+.drawer-filter-input, .search-input { min-width: 0; }
+.drawer-content { min-height: 0; overflow-anchor: none; overscroll-behavior: contain; }
+.drawer-content > * { flex-shrink: 0; }
+.drawer-toolbar { flex-wrap: wrap; }
+.search-bar { flex-wrap: wrap; }
+.search-input { width: min(320px, 46vw); }
+.chapter-row { display: flex; align-items: center; border-radius: var(--pdf-radius); }
+.chapter-row[aria-current], .result-match[aria-current] {
+  background: color-mix(in srgb, var(--pdf-primary) 17%, var(--pdf-card));
+  box-shadow: inset 3px 0 var(--pdf-primary);
+}
+.chapter-toggle {
+  width: 24px;
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--pdf-muted-fg);
+  cursor: pointer;
+}
+.chapter-toggle:hover { color: var(--pdf-fg); }
+.outline-item { min-width: 0; line-height: 1.5; padding-left: 3px; }
+.outline-item span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.thumbnail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(120px, 100%), 1fr));
+  gap: 10px;
+}
+.thumbnail {
+  border: 1px solid var(--pdf-border);
+  border-radius: 7px;
+  padding: 8px 5px 6px;
+  display: grid;
+  gap: 7px;
+  justify-items: center;
+  background: var(--pdf-bg);
+  cursor: pointer;
+  color: var(--pdf-muted-fg);
+  font-variant-numeric: tabular-nums;
+  scroll-margin-block: 8px;
+}
+.thumbnail:hover, .result-match:hover { background: var(--pdf-accent); }
+.thumbnail[aria-current] {
+  border-color: var(--pdf-primary);
+  background: color-mix(in srgb, var(--pdf-primary) 16%, var(--pdf-card));
+  color: var(--pdf-fg);
+  font-weight: 600;
+}
+.thumbnail-preview { height: 144px; width: 100%; display: grid; place-items: center; }
+.thumbnail canvas {
+  width: 100%;
+  height: 144px;
+  max-width: 112px;
+  object-fit: contain;
+}
+.result-page {
+  font-size: 11px;
+  color: var(--pdf-muted-fg);
+  font-weight: 600;
+  padding: 7px 8px 1px;
+}
+.result-match {
+  padding: 8px 10px;
+  text-align: left;
+  background: var(--pdf-bg);
+  color: var(--pdf-fg);
+  line-height: 1.6;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  border-radius: var(--pdf-radius);
+  border: 0;
+}
+.result-match mark { color: #422006; background: #fde68a; border-radius: 2px; }
+.immersive > .toolbar, .immersive .side-drawer, .immersive .page-badge { display: none; }
+.immersive .viewport-scroll:focus { outline: none; }
+.reading-controls {
+  position: absolute;
+  top: 14px;
+  right: 22px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  padding: 3px 5px 3px 12px;
+  gap: 6px;
+  background: var(--pdf-card);
+  color: var(--pdf-fg);
+  font-size: 11px;
+  border: 1px solid var(--pdf-border);
+  border-radius: 9px;
+  box-shadow: 0 3px 12px rgb(0 0 0 / 14%);
+  opacity: .42;
+  transition: opacity .15s;
+}
+.reading-controls:hover, .reading-controls:focus-within { opacity: 1; }
+@media (max-width: 580px) {
+  .side-drawer { width: 49vw; }
+  .drawer-tabs { padding-inline: 2px; }
+  .drawer-tab { padding: 5px 2px; font-size: 11px; }
+  .toolbar > .toolbar-group:not(:first-child) { display: contents; }
+  .toolbar { justify-content: flex-start; }
+  .toolbar { max-height: 36vh; overflow-y: auto; }
+  .dropdown-menu { position: fixed; top: 30vh; right: 10px; max-height: 65vh; overflow: auto; }
+  .search-bar { padding: 5px; gap: 3px; }
+  .search-input { flex: 1; }
 }
